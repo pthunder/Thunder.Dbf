@@ -1474,6 +1474,37 @@ public sealed partial class DbfTable : IDisposable
     }
 
     /// <summary>
+    /// The values a new record would read back with if <paramref name="values"/> were appended: numbers
+    /// rounded to the field's decimals, text as the code page holds it, blanks where the field can't hold
+    /// null. Writes nothing, and throws what <see cref="Append"/> would for a value that doesn't fit. A null
+    /// autoincrement value stays null, since the table only picks the number when it writes the record.
+    /// </summary>
+    public object?[] AsStored(params object?[] values)
+    {
+        values = (object?[])AllValues(values).Clone();
+        for (var i = 0; i < Fields.Count; i++)
+        {
+            var field = Fields[i];
+            if (i == Header.NullFlagsFieldIndex)
+                values[i] = null;
+            else if (DbfValueCodec.IsMemoField(field))
+            {
+                var memo = PrepareMemo(field, values[i]);
+                values[i] = memo.Data is null ? memo.Pointer
+                    : field.Type == 'M' && !field.IsBinary && memo.BlockType == DbfMemoFile.TextBlock ? Encoding.GetString(memo.Data)
+                    : memo.Data;
+            }
+            else if (values[i] is not null || (field.NullBit is null && !field.IsAutoIncrement))
+            {
+                var stored = new byte[field.Length];
+                DbfValueCodec.Encode(field, values[i], stored, _strictEncoding);
+                values[i] = DbfValueCodec.Decode(field, stored, Encoding);
+            }
+        }
+        return values;
+    }
+
+    /// <summary>
     /// Adds many records quickly: rows are written in sequence and the header is committed every
     /// <paramref name="commitEvery"/> rows and at the end, instead of after each one. If the process
     /// dies midway, the table holds every row up to the last commit. Returns the number of rows added.

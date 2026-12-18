@@ -99,7 +99,7 @@ internal sealed class SqlTable
         AddParameter(command, "@p0", recno.HasValue ? (long)recno.Value : null);
         AddParameter(command, "@p1", deleted);
         for (var i = 0; i < values.Count; i++)
-            AddParameter(command, $"@p{i + 2}", values[i]);
+            AddParameter(command, $"@p{i + 2}", InSql(Fields[i], values[i]));
         command.ExecuteNonQuery();
     }
 
@@ -110,7 +110,7 @@ internal sealed class SqlTable
         using var command = Command($"update {Q(Name)} set {string.Join(", ", sets)} where {Q(RecnoColumn)} = @recno", transaction);
         AddParameter(command, "@deleted", deleted);
         for (var i = 0; i < values.Count; i++)
-            AddParameter(command, $"@p{i}", values[i]);
+            AddParameter(command, $"@p{i}", InSql(Fields[i], values[i]));
         AddParameter(command, "@recno", (long)recno);
         command.ExecuteNonQuery();
     }
@@ -124,10 +124,18 @@ internal sealed class SqlTable
     }
 
     /// <summary>Every row: its _id, _recno, _deleted and field values (converted to DBF types).</summary>
-    public List<SqlRow> ReadAll(DbTransaction? transaction = null)
+    public List<SqlRow> ReadAll(DbTransaction? transaction = null) => ReadRows(null, transaction);
+
+    /// <summary>The row with this _id, or null when it's gone.</summary>
+    public SqlRow? ReadById(long id, DbTransaction? transaction) => ReadRows(id, transaction).SingleOrDefault();
+
+    private List<SqlRow> ReadRows(long? id, DbTransaction? transaction)
     {
         var columns = new[] { IdColumn, RecnoColumn, DeletedColumn }.Concat(Fields.Select(f => f.Name));
-        using var command = Command($"select {string.Join(", ", columns.Select(Q))} from {Q(Name)}", transaction);
+        using var command = Command($"select {string.Join(", ", columns.Select(Q))} from {Q(Name)}" +
+            (id is null ? "" : $" where {Q(IdColumn)} = @id"), transaction);
+        if (id is not null)
+            AddParameter(command, "@id", id.Value);
         using var reader = command.ExecuteReader();
         var rows = new List<SqlRow>();
         while (reader.Read())
@@ -184,6 +192,23 @@ internal sealed class SqlTable
         }
         return System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
     }
+
+    /// <summary>
+    /// The fingerprint the row has when read back from SQL. It only differs from <see cref="Fingerprint"/>
+    /// for a float (F) field with more digits than SQL's double holds: 9007199254740993 comes back as
+    /// 9007199254740992, and that rounding mustn't be taken for an edit made in SQL.
+    /// </summary>
+    public string SqlFingerprint(bool deleted, IReadOnlyList<object?> values) =>
+        Fingerprint(deleted, values.Select((v, i) => InSql(Fields[i], v)).ToArray());
+
+    /// <summary>Whether a DBF value and a SQL value of this field are the same, as far as SQL can tell.</summary>
+    public static bool SameInSql(DbfField field, object? dbf, object? sql) =>
+        dbf is null || sql is null ? dbf is null && sql is null : Canonical(field, InSql(field, dbf)) == Canonical(field, sql);
+
+    // Through the number's text, which rounds to the nearest double on every runtime.
+    private static object? InSql(DbfField field, object? value) => field.Type == 'F' && value is decimal d
+        ? double.Parse(d.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture)
+        : value;
 
     private static string Canonical(DbfField field, object? value) => value switch
     {

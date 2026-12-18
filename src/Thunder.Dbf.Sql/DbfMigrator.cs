@@ -17,7 +17,7 @@ public sealed record DbfMigrationOptions
     /// <summary>Copy records marked deleted too (with _deleted set). Off by default.</summary>
     public bool IncludeDeleted { get; init; }
 
-    /// <summary>Drop and recreate SQL tables that already exist. Off by default: existing tables are an error.</summary>
+    /// <summary>Drop and recreate SQL tables that already exist, and forget what <see cref="DbfBridge"/> remembered about them. Off by default: existing tables are an error.</summary>
     public bool ReplaceExisting { get; init; }
 
     /// <summary>Rows per transaction. Large batches are faster; small ones hold locks for less time.</summary>
@@ -76,6 +76,8 @@ public static class DbfMigrator
         // statement, and on PostgreSQL a failed statement aborts the transaction it ran in: the
         // CREATE TABLE after it would then be refused, so nothing could be migrated into an empty database.
         var exists = sql.Exists();
+        var memory = new SyncMemory(connection, dialect, sql.Name);
+        var remembered = memory.Exists();
         using (var transaction = connection.BeginTransaction())
         {
             if (exists)
@@ -86,6 +88,10 @@ public static class DbfMigrator
                 sql.Drop(transaction);
             }
             sql.Create(transaction);
+            // What the bridge remembers is about the rows of the table this one replaces. Kept, it would
+            // read every row missing from the new table as one deleted in SQL.
+            if (remembered)
+                memory.Clear(transaction);
             transaction.Commit();
         }
 

@@ -10,6 +10,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Six fixes to the two-way SQL bridge (`DbfBridge`), four of which could lose or wrongly change data. Anyone running it against live tables should upgrade.
+
+**Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. Three things behave differently:
+- A sync is refused when the mirror table is gone but the bridge remembers its rows, and when the mirror has no rows left. If your application really does empty a bridged table, set `AllowEmptyMirror = true`.
+- A DBF record is no longer taken for a new SQL row just because their values match: the two become two rows. A 0.5.0 sync cut off between its DBF append and its SQL commit left no note to finish by, so run one clean sync with 0.5.0 before upgrading.
+- The migrator clears a table's rows from `_thunder_sync` when it creates that table, so there's no need to do it by hand after `ReplaceExisting`.
+
+### Fixed
+
+- **Losing the SQL mirror no longer deletes the DBF's records.** When the mirror table had been dropped but `_thunder_sync` remained, the next sync made an empty mirror, read it as every row deleted in SQL, and marked every unchanged DBF record deleted, even with `DbfWins`. A mirror restored or recreated empty did the same. Both are now refused before anything is written.
+- **A packed table whose record count has grown back is refused.** The bridge only noticed a `PACK` while the table was shorter than at the last sync. Once new records made up the difference, SQL rows were paired with the wrong records, and a SQL change could overwrite another customer's record. The bridge now also notices records that have moved. Some packs still can't be told from edits, so rebuild the mirror after any pack; [the guide](docs/sql.md) says when and how.
+- **An edit the legacy app makes during a sync is no longer overwritten.** The bridge decided what to do from an unlocked read, then wrote every field. It now locks the record, reads it again and decides again before writing, and writes only the fields that differ.
+- **Identical rows added on both sides stay two rows.** Two separate sales with the same values, one entered in the legacy app and one in SQL between syncs, were merged into one.
+- **Retrying a sync that was cut off no longer adds a row twice when the DBF rounded it.** A SQL 5.124 stored as 5.12 wasn't recognized on the retry. New rows are now noted in `_thunder_sync` before they're appended, with what the DBF will store.
+- **A float (`F`) field with more than 15 digits keeps them.** SQL holds it as a double, and the next sync took the rounding for an edit made in SQL: 9007199254740993 became 9007199254740992 in the DBF with nobody having changed it.
+
+### Added
+
+- `DbfBridge.AllowEmptyMirror`, to let an emptied SQL mirror mark every DBF record deleted.
+- `DbfTable.AsStored(values)` returns the values a record would read back with if they were appended, without writing anything.
+
 ## [0.5.0] - 2026-11-14
 
 Thunder.Dbf now targets .NET 11 as well as .NET 10, and allocates less on seeks, appends and reads. Two fixes are worth upgrading for: on the .NET 11 runtime a double was converted to decimal exactly (1.23 became 1.2299999999999999822...), which could round currency wrongly and miss seeks; and a FoxPro `.cdx` left torn by a killed `DeferIndexWrites` batch could only be repaired in Visual FoxPro, where `RebuildIndex()` now repairs it.
