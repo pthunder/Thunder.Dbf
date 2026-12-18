@@ -86,7 +86,10 @@ Writes into the DBF go through `DbfTable`, so they take the legacy app's locks, 
 
 **Edits during a sync.** Before a SQL change is written to a DBF record, the record is locked and read again. If the legacy app changed it in the meantime, that counts as a change on both sides and the policy decides.
 
-**A sync cut off partway.** Each new SQL row is noted in `_thunder_sync` before it's appended to the DBF. If the program stops before SQL records the new record's number, the next sync finds the record by that note instead of appending it again. If the legacy app edits that record before the next sync, the bridge can't recognize it and adds the row again.
+**A sync cut off partway.** Every write to the DBF is noted in `_thunder_sync` before it's made. If the program stops before SQL has recorded the result, the next sync recognizes the bridge's own writes by those notes: a new row isn't appended twice, and a change isn't taken for one the legacy app made. The notes go by what the record looks like, so two things can still fool them between a sync cut off this way and the next one:
+
+- The legacy app edits a record the bridge had just appended: the row is added again.
+- The program stops after noting a new row but before appending it, and the legacy app then adds a record with exactly the same values: the two become one row, and if the SQL row was deleted meanwhile, so is the record.
 
 ### When a sync is refused
 
@@ -94,12 +97,15 @@ Each of these throws a `DbfException` and changes nothing:
 
 | What the bridge found | What to do |
 |---|---|
-| The mirror table is gone, but `_thunder_sync` remembers its rows | Restore it, or run the migrator to build it again from the DBF |
-| The mirror has no rows left | If it was recreated or restored empty, run the migrator with `ReplaceExisting`. If your application really does empty the table, set `AllowEmptyMirror = true` |
-| The DBF has fewer records than at the last sync, or its records have moved: it was packed | Run the migrator with `ReplaceExisting` |
+| The mirror table is gone, but `_thunder_sync` remembers its rows | Run the migrator to build it again from the DBF |
+| None of the rows the mirror had are left (new ones don't count) | If it was recreated or restored empty, run the migrator with `ReplaceExisting`. If your application really does empty the table, set `AllowEmptyMirror = true` |
+| The DBF has fewer records than at the last sync: it was packed or truncated | Run the migrator with `ReplaceExisting` |
+| The DBF's records look moved, as a pack moves them | The same. If you know it wasn't packed, set `AllowMovedRecords = true` for one sync |
 
 Rebuilding the mirror loses SQL changes that hadn't been synced, so copy those out first.
 
-**Don't pack a bridged table without rebuilding its mirror.** Rows are paired by record number, and `PACK` changes those. The bridge notices most packs, but some look just like edits: if the last records were deleted, packed away and replaced by new ones before the next sync, nothing in the file says so. Sync, pack, then rebuild the mirror.
+**Don't restore the mirror from a backup on its own.** Next to a newer `_thunder_sync`, its old rows look like edits made in SQL and its missing ones like deletes, and both would be copied over the DBF. Build it again from the DBF instead.
+
+**Don't pack a bridged table without rebuilding its mirror.** Rows are paired by record number, and `PACK` changes those. The bridge notices most packs, but some look just like edits: if the last records were deleted, packed away and replaced by new ones before the next sync, nothing in the file says so. Sync, pack, then rebuild the mirror. The other way round, a legacy app that moves values up from one record to the one before it, right at the end of a table, can look like a pack when it isn't; that's what `AllowMovedRecords` is for.
 
 **Choosing the policy.** `DbfWins` (the default) treats the legacy system as the system of record, which suits a migration where the old app is still in charge. Switch to `SqlWins` once the new app takes over.

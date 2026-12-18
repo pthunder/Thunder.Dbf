@@ -10,25 +10,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Six fixes to the two-way SQL bridge (`DbfBridge`), four of which could lose or wrongly change data. Anyone running it against live tables should upgrade.
+A hardening release for the two-way SQL bridge (`DbfBridge`). Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.
 
-**Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. Three things behave differently:
-- A sync is refused when the mirror table is gone but the bridge remembers its rows, and when the mirror has no rows left. If your application really does empty a bridged table, set `AllowEmptyMirror = true`.
-- A DBF record is no longer taken for a new SQL row just because their values match: the two become two rows. A 0.5.0 sync cut off between its DBF append and its SQL commit left no note to finish by, so run one clean sync with 0.5.0 before upgrading.
+**Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. These things behave differently:
+- A sync is refused when the mirror table is gone but the bridge remembers its rows, and when none of the rows the mirror had are left. If your application really does empty a bridged table, set `AllowEmptyMirror = true`.
+- A sync is refused when the DBF's records look as if a `PACK` had moved them. If you know the table wasn't packed, set `AllowMovedRecords = true` for one sync.
+- A DBF record is no longer taken for a new SQL row just because their values match: the two become two rows. A 0.5.0 sync cut off between its DBF append and its SQL commit left no note to finish by, so run one clean sync with 0.5.0 before upgrading, and don't run 0.5.0 and this version against the same table.
 - The migrator clears a table's rows from `_thunder_sync` when it creates that table, so there's no need to do it by hand after `ReplaceExisting`.
 
 ### Fixed
 
-- **Losing the SQL mirror no longer deletes the DBF's records.** When the mirror table had been dropped but `_thunder_sync` remained, the next sync made an empty mirror, read it as every row deleted in SQL, and marked every unchanged DBF record deleted, even with `DbfWins`. A mirror restored or recreated empty did the same. Both are now refused before anything is written.
-- **A packed table whose record count has grown back is refused.** The bridge only noticed a `PACK` while the table was shorter than at the last sync. Once new records made up the difference, SQL rows were paired with the wrong records, and a SQL change could overwrite another customer's record. The bridge now also notices records that have moved. Some packs still can't be told from edits, so rebuild the mirror after any pack; [the guide](docs/sql.md) says when and how.
-- **An edit the legacy app makes during a sync is no longer overwritten.** The bridge decided what to do from an unlocked read, then wrote every field. It now locks the record, reads it again and decides again before writing, and writes only the fields that differ.
+- **Losing the SQL mirror no longer deletes the DBF's records.** When the mirror table had been dropped but `_thunder_sync` remained, the next sync made an empty mirror, read it as every row deleted in SQL, and marked every unchanged DBF record deleted, even with `DbfWins`. A mirror restored or recreated empty did the same. Both are now refused before anything is written, also when the application has already added new rows.
+- **A packed table whose record count has grown back is refused.** The bridge only noticed a `PACK` while the table was shorter than at the last sync. Once new records made up the difference, SQL rows were paired with the wrong records, and a SQL change could overwrite another customer's record. The bridge now also notices records that have moved, before the first sync of a migrated table too. Some packs still can't be told from edits, so rebuild the mirror after any pack; [the guide](docs/sql.md) says when and how.
+- **An edit the legacy app makes during a sync is no longer overwritten.** The bridge decided what to do from an unlocked read, then wrote every field. It now locks the record, reads it again and decides again if it changed, and writes only the fields that differ.
+- **After a failed sync, the bridge knows its own writes.** When a sync wrote a SQL change to the DBF and then failed (another record was locked, say), the next one took its own write for a legacy edit. A newer SQL edit of the same row was then overwritten with the older one, and deleted rows came back. Every write to the DBF is now noted in `_thunder_sync` before it's made.
+- **Retrying a sync that was cut off no longer adds a row twice** when the DBF rounded it (a SQL 5.124 stored as 5.12), or when the SQL row was edited in between.
 - **Identical rows added on both sides stay two rows.** Two separate sales with the same values, one entered in the legacy app and one in SQL between syncs, were merged into one.
-- **Retrying a sync that was cut off no longer adds a row twice when the DBF rounded it.** A SQL 5.124 stored as 5.12 wasn't recognized on the retry. New rows are now noted in `_thunder_sync` before they're appended, with what the DBF will store.
-- **A float (`F`) field with more than 15 digits keeps them.** SQL holds it as a double, and the next sync took the rounding for an edit made in SQL: 9007199254740993 became 9007199254740992 in the DBF with nobody having changed it.
+- **Two bridges on one table no longer trip over each other.** One could report the table as packed, or append a row again, because it had counted the records before the other finished.
+- **Values that SQL returns differently are no longer taken for edits made in SQL**, which wrote them back over the DBF with nobody having changed them:
+  - a float (`F`) field with more than 15 digits (9007199254740993 became 9007199254740992);
+  - in SQLite, a memo of more than 512 characters with a NUL in it, which was cut at the NUL;
+  - a numeric field holding a number too small for a decimal, which became 0, or too big for one, which stopped every later sync;
+  - a double of minus zero, with which `SqlWins` kept undoing the legacy app's edits to that record;
+  - a text memo stored in a block marked as a picture, which became the words `System.Byte[]`.
+- **On SQL Server, dates, times and empty binary fields are sent with their own types.** Left to the driver's guess, a date before 1753 couldn't be sent, milliseconds were rounded, and an empty binary memo, general or picture field was refused. Not yet run against a live SQL Server.
 
 ### Added
 
-- `DbfBridge.AllowEmptyMirror`, to let an emptied SQL mirror mark every DBF record deleted.
+- `DbfBridge.AllowEmptyMirror`, to let a SQL mirror that has lost all its rows mark their DBF records deleted.
+- `DbfBridge.AllowMovedRecords`, to sync a table that looks packed but wasn't.
 - `DbfTable.AsStored(values)` returns the values a record would read back with if they were appended, without writing anything.
 
 ## [0.5.0] - 2026-11-14
