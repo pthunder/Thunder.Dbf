@@ -23,8 +23,12 @@ internal sealed class SqlTable
     private readonly DbConnection _connection;
     private readonly SqlDialect _dialect;
 
-    public SqlTable(DbConnection connection, SqlDialect dialect, string name, IReadOnlyList<DbfField> fields)
+    private readonly Encoding _encoding;
+
+    public SqlTable(DbConnection connection, SqlDialect dialect, string name, DbfTable table)
     {
+        var fields = table.Fields;
+        _encoding = table.Encoding;
         _connection = connection;
         _dialect = dialect;
         Name = name;
@@ -99,7 +103,7 @@ internal sealed class SqlTable
         AddParameter(command, "@p0", recno.HasValue ? (long)recno.Value : null);
         AddParameter(command, "@p1", deleted);
         for (var i = 0; i < values.Count; i++)
-            AddParameter(command, $"@p{i + 2}", values[i]);
+            AddParameter(command, $"@p{i + 2}", values[i], Fields[i]);
         command.ExecuteNonQuery();
     }
 
@@ -110,7 +114,7 @@ internal sealed class SqlTable
         using var command = Command($"update {Q(Name)} set {string.Join(", ", sets)} where {Q(RecnoColumn)} = @recno", transaction);
         AddParameter(command, "@deleted", deleted);
         for (var i = 0; i < values.Count; i++)
-            AddParameter(command, $"@p{i}", values[i]);
+            AddParameter(command, $"@p{i}", values[i], Fields[i]);
         AddParameter(command, "@recno", (long)recno);
         command.ExecuteNonQuery();
     }
@@ -124,17 +128,28 @@ internal sealed class SqlTable
     }
 
     /// <summary>Every row: its _id, _recno, _deleted and field values (converted to DBF types).</summary>
-    public List<SqlRow> ReadAll(DbTransaction? transaction = null)
+    public List<SqlRow> ReadAll(DbTransaction? transaction = null) => ReadRows(IdColumn, null, transaction);
+
+    /// <summary>The row with this _id, or null when it's gone.</summary>
+    public SqlRow? ReadById(long id, DbTransaction? transaction) => ReadRows(IdColumn, id, transaction).SingleOrDefault();
+
+    /// <summary>The row that mirrors this record, or null when it's gone.</summary>
+    public SqlRow? ReadByRecno(int recno, DbTransaction? transaction) => ReadRows(RecnoColumn, recno, transaction).SingleOrDefault();
+
+    private List<SqlRow> ReadRows(string column, long? key, DbTransaction? transaction)
     {
         var columns = new[] { IdColumn, RecnoColumn, DeletedColumn }.Concat(Fields.Select(f => f.Name));
-        using var command = Command($"select {string.Join(", ", columns.Select(Q))} from {Q(Name)}", transaction);
+        using var command = Command($"select {string.Join(", ", columns.Select(Q))} from {Q(Name)}" +
+            (key is null ? "" : $" where {Q(column)} = @key"), transaction);
+        if (key is not null)
+            AddParameter(command, "@key", key.Value);
         using var reader = command.ExecuteReader();
         var rows = new List<SqlRow>();
         while (reader.Read())
         {
             var values = new object?[Fields.Count];
             for (var i = 0; i < Fields.Count; i++)
-                values[i] = _dialect.FromDatabase(reader.GetValue(i + 3), Fields[i]);
+                values[i] = AsText(Fields[i], _dialect.FromDatabase(reader.GetValue(i + 3), Fields[i]));
             rows.Add(new SqlRow(
                 System.Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
                 reader.IsDBNull(1) ? null : System.Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture),
@@ -149,9 +164,13 @@ internal sealed class SqlTable
     {
         var values = new object?[Fields.Count];
         for (var i = 0; i < Fields.Count; i++)
-            values[i] = record[IndexIn(table, Fields[i])];
+            values[i] = AsText(Fields[i], record[IndexIn(table, Fields[i])]);
         return values;
     }
+
+    // A text memo stored in a block marked as a picture reads as bytes. Its SQL column holds text.
+    private object? AsText(DbfField field, object? value) =>
+        field.Type == 'M' && !field.IsBinary && value is byte[] bytes ? _encoding.GetString(bytes) : value;
 
     public static int IndexIn(DbfTable table, DbfField field)
     {
@@ -185,11 +204,37 @@ internal sealed class SqlTable
         return System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
     }
 
+    /// <summary>
+    /// The fingerprint the row has when read back from SQL. It differs from <see cref="Fingerprint"/> only
+    /// for values SQL can't hold as they are, whose loss on the way mustn't be taken for an edit made in SQL.
+    /// </summary>
+    public string SqlFingerprint(bool deleted, IReadOnlyList<object?> values) =>
+        Fingerprint(deleted, values.Select((v, i) => Comparable(Fields[i], v)).ToArray());
+
+    /// <summary>Whether a DBF value and a SQL value of this field are the same, as far as SQL can tell.</summary>
+    public static bool SameInSql(DbfField field, object? dbf, object? sql) =>
+        dbf is null || sql is null ? dbf is null && sql is null
+            : Canonical(field, Comparable(field, dbf)!) == Canonical(field, Comparable(field, sql)!);
+
+    // What's left of a value once SQL has held it. A float field is a double there (9007199254740993 comes
+    // back as 9007199254740992), and text with a NUL in it may come back cut at the NUL (the SQLite driver
+    // does that to long text), so only the part before the NUL is compared.
+    private static object? Comparable(DbfField field, object? value) => value switch
+    {
+        decimal d when field.Type == 'F' => Nearest(d),
+        string text when text.Contains('\0') => text[..text.IndexOf('\0')],
+        _ => value,
+    };
+
+    // Through the number's text, which rounds to the nearest double on every runtime.
+    private static double Nearest(decimal d) => double.Parse(d.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+
     private static string Canonical(DbfField field, object? value) => value switch
     {
         string s => field.Type is 'C' ? s.TrimEnd(' ') : s,
         decimal d => CanonicalDecimal(d),
-        double d => d.ToString("R", CultureInfo.InvariantCulture),
+        double d when field.Type == 'N' && SqlDialect.NumberFrom(d.ToString("R", CultureInfo.InvariantCulture)) is decimal exact => CanonicalDecimal(exact),
+        double d => d == 0 ? "0" : d.ToString("R", CultureInfo.InvariantCulture), // -0 comes back from SQL as 0
         int n => n.ToString(CultureInfo.InvariantCulture),
         bool b => b ? "T" : "F",
         DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -213,10 +258,16 @@ internal sealed class SqlTable
         return command;
     }
 
-    private void AddParameter(DbCommand command, string name, object? value)
+    private void AddParameter(DbCommand command, string name, object? value, DbfField? field = null)
     {
+        if (field is { Type: 'F' } && value is decimal number)
+            value = Nearest(number);
+        else if (field is { Type: 'N' } && value is double wide && _dialect.TypeFor(field) == "text")
+            value = wide.ToString("R", CultureInfo.InvariantCulture); // a text column would keep 15 digits of a double
         var parameter = command.CreateParameter();
         parameter.ParameterName = name;
+        if (field is not null && _dialect.ParameterTypeFor(field) is { } type)
+            parameter.DbType = type;
         parameter.Value = _dialect.ToDatabase(value);
         command.Parameters.Add(parameter);
     }

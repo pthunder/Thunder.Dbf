@@ -10,6 +10,51 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+A hardening release, most of it for the two-way SQL bridge (`DbfBridge`), the rest for what a crash, a held lock or a full file leaves behind. Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.
+
+**Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. These things behave differently:
+- A sync is refused when the mirror table is gone but the bridge remembers its rows, and when none of the rows the mirror had are left. If your application really does empty a bridged table, set `AllowEmptyMirror = true`.
+- A sync is refused when the DBF's records look as if a `PACK` had moved them. If you know the table wasn't packed, set `AllowMovedRecords = true` for one sync.
+- A DBF record is no longer taken for a new SQL row just because their values match: the two become two rows. A 0.5.0 sync cut off between its DBF append and its SQL commit left no note to finish by, so run one clean sync with 0.5.0 before upgrading, and don't run 0.5.0 and this version against the same table.
+- In the ADO.NET provider, a `double` or `float` parameter meets an N, F, Y or I column the same way it is stored there, with or without an index. A whole number is exactly that number, so 9007199254740992.0 no longer also finds 9007199254740993, and any other is the decimal it prints as, so 1.23f finds 1.23.
+- A whole `float` above 16,777,216 (or `double` above 9,007,199,254,740,992) is now stored in an N, F or Y field as its exact value. Earlier versions stored what it prints as: 123456792f became 123456790. Rows already written that way keep the number they have.
+- In the ADO.NET provider, a `float` with a fraction is refused by an I column, as a `double` is. It was rounded without a word.
+- The migrator clears a table's rows from `_thunder_sync` when it creates that table, so there's no need to do it by hand after `ReplaceExisting`.
+
+### Fixed
+
+- **Losing the SQL mirror no longer deletes the DBF's records.** When the mirror table had been dropped but `_thunder_sync` remained, the next sync made an empty mirror, read it as every row deleted in SQL, and marked every unchanged DBF record deleted, even with `DbfWins`. A mirror restored or recreated empty did the same. Both are now refused before anything is written, also when the application has already added new rows.
+- **A packed table whose record count has grown back is refused.** The bridge only noticed a `PACK` while the table was shorter than at the last sync. Once new records made up the difference, SQL rows were paired with the wrong records, and a SQL change could overwrite another customer's record. The bridge now also notices records that have moved, before the first sync of a migrated table too. Some packs still can't be told from edits, so rebuild the mirror after any pack; [the guide](docs/sql.md) says when and how.
+- **An edit the legacy app makes during a sync is no longer overwritten.** The bridge decided what to do from an unlocked read, then wrote every field. It now locks the record, reads it again and decides again if it changed, and writes only the fields that differ.
+- **After a failed sync, the bridge knows its own writes.** When a sync wrote a SQL change to the DBF and then failed (another record was locked, say), the next one took its own write for a legacy edit. A newer SQL edit of the same row was then overwritten with the older one, and deleted rows came back. Every write to the DBF is now noted in `_thunder_sync` before it's made.
+- **Retrying a sync that was cut off no longer adds a row twice** when the DBF rounded it (a SQL 5.124 stored as 5.12), or when the SQL row was edited in between.
+- **Identical rows added on both sides stay two rows.** Two separate sales with the same values, one entered in the legacy app and one in SQL between syncs, were merged into one.
+- **Two bridges on one table no longer trip over each other.** One could report the table as packed, or append a row again, because it had counted the records before the other finished.
+- **Values that SQL returns differently are no longer taken for edits made in SQL**, which wrote them back over the DBF with nobody having changed them:
+  - a float (`F`) field with more than 15 digits (9007199254740993 became 9007199254740992);
+  - in SQLite, a memo of more than 512 characters with a NUL in it, which was cut at the NUL;
+  - a numeric field holding a number too small for a decimal, which became 0, or too big for one, which stopped every later sync;
+  - a double of minus zero, with which `SqlWins` kept undoing the legacy app's edits to that record;
+  - a text memo stored in a block marked as a picture, which became the words `System.Byte[]`.
+- **On SQL Server, dates, times and empty binary fields are sent with their own types.** Left to the driver's guess, a date before 1753 couldn't be sent, milliseconds were rounded, and an empty binary memo, general or picture field was refused. Not yet run against a live SQL Server.
+- **An `.mdx` that couldn't be checked when the table opened is checked by the first write.** If any record was locked at that moment, or a journal note was waiting to be finished, the check for a cut-off write was skipped for good, and writes went on into an index missing keys. A record someone keeps open in the legacy app still doesn't stop writes to the others.
+- **An index is never kept twice.** `MaintainIndex` on an index the table already kept, named through another spelling of its folder (a link, say), attached it a second time, and the two copies wrote over each other's changes.
+- **A `DeferIndexWrites` batch finishes an append that was cut off after its table was opened.** It cleared the journal's note about that append without adding the missing key, so the record couldn't be found through the index.
+- **An autoincrement number given by hand can't be handed out again.** A crash between writing the record and moving the table's next number on left the number free, and the next append used it a second time. The next number is now written first.
+- **A cut-off memo is noticed whatever its pointer is padded with.** dBASE III memo pointers padded with NULs read correctly but were skipped by the check for a memo that lost its end, so the next memo written became part of the old one.
+- **A memo file no longer grows past 2 GB**, which dBASE and FoxPro can't open. The memo is refused before anything is written.
+- **A `.cdx` of the same name in another folder doesn't stand in for the table's own.** Attaching one with `MaintainIndex` lifted the refusal to write while the table's own index was missing or out of step.
+- **A query gives the same rows with and without an index** when a `double` parameter meets whole numbers above 2^53. `UPDATE` and `DELETE` choose their records the same way.
+- **The web service's backups include the table's `.cpg`**, without which accented text read back wrong, and its `.ndx`, `.ntx` and `.idx` indexes of the same name.
+- **A line cut short in the web service's write journal no longer garbles the entry after it.**
+- **The web service no longer uses a `Microsoft.Bcl.Cryptography` with a known denial-of-service flaw** (CVE-2026-128145). A sign-in package brought in 10.0.2; it's now 11.0.1. The NuGet packages never used it.
+
+### Added
+
+- `DbfBridge.AllowEmptyMirror`, to let a SQL mirror that has lost all its rows mark their DBF records deleted.
+- `DbfBridge.AllowMovedRecords`, to sync a table that looks packed but wasn't.
+- `DbfTable.AsStored(values)` returns the values a record would read back with if they were appended, without writing anything.
+
 ## [0.5.0] - 2026-11-14
 
 Thunder.Dbf now targets .NET 11 as well as .NET 10, and allocates less on seeks, appends and reads. Two fixes are worth upgrading for: on the .NET 11 runtime a double was converted to decimal exactly (1.23 became 1.2299999999999999822...), which could round currency wrongly and miss seeks; and a FoxPro `.cdx` left torn by a killed `DeferIndexWrites` batch could only be repaired in Visual FoxPro, where `RebuildIndex()` now repairs it.

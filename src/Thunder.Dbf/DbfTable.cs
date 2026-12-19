@@ -174,13 +174,8 @@ public sealed partial class DbfTable : IDisposable
                 {
                     if (field.NullBit is { } bit && nullFlags is not null && IsBitSet(row.Slice(nullFlags.Offset, nullFlags.Length), bit))
                         continue;
-                    var bytes = row.Slice(field.Offset, field.Length);
-                    int block;
-                    if (field.Length == 4)
-                        block = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes);
-                    else if (!int.TryParse(System.Text.Encoding.ASCII.GetString(bytes).Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out block))
-                        continue;
-                    if (block > highest)
+                    // Read as the field itself is read: a pointer missed here is a cut that isn't noticed.
+                    if (DbfValueCodec.TryMemoBlock(row.Slice(field.Offset, field.Length), out var block) && block > highest)
                         highest = block;
                 }
             }
@@ -440,7 +435,8 @@ public sealed partial class DbfTable : IDisposable
             RequireExclusive("Rebuilding an index");
         var full = Path.GetFullPath(path);
         var name = Path.GetFileName(full);
-        if (_attachedIndexes.ContainsKey(full))
+        // By the file, not only its path: kept twice (its folder named through a link, say), both would write it.
+        if (_attachedIndexes.ContainsKey(full) || _attachedIndexes.Keys.Any(kept => FileIdentity.SameFile(kept, full)))
         {
             // Already kept: asking for a rebuild still rebuilds.
             if (rebuild)
@@ -457,7 +453,9 @@ public sealed partial class DbfTable : IDisposable
                     ? "Rebuild it in the legacy app, or open with allowUnmaintainedIndexes: true if it will be rebuilt before use."
                     : "If it's only the sort order, MaintainIndex(path, rebuild: true) takes it over and rebuilds it in byte order. Otherwise rebuild it in the legacy app.", _path);
         var unmaintainedBefore = _unmaintainedIndexes;
-        _unmaintainedIndexes = _unmaintainedIndexes.Where(n => !n.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+        // Those are files next to the table: one of the same name kept somewhere else doesn't stand in for them.
+        if (IsCompanion(full))
+            _unmaintainedIndexes = _unmaintainedIndexes.Where(n => !n.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (!rebuild)
             return;
         try
@@ -486,7 +484,24 @@ public sealed partial class DbfTable : IDisposable
 
     private bool IsStructuralCdx(string file) =>
         Path.GetExtension(file).Equals(".cdx", StringComparison.OrdinalIgnoreCase) && _path is not null
-        && Path.GetFileNameWithoutExtension(file).Equals(Path.GetFileNameWithoutExtension(_path), StringComparison.OrdinalIgnoreCase);
+        && Path.GetFileNameWithoutExtension(file).Equals(Path.GetFileNameWithoutExtension(_path), StringComparison.OrdinalIgnoreCase)
+        && IsCompanion(file);
+
+    // Whether a file is next to the table, and not one of the same name somewhere else. A bare name is
+    // one of the files listed there. A folder can be spelled more than one way (a link, a mapped drive),
+    // so when the spellings differ it's the files that are compared.
+    private bool IsCompanion(string file)
+    {
+        if (_path is null)
+            return false;
+        if (string.IsNullOrEmpty(Path.GetDirectoryName(file)))
+            return true;
+        var folder = Path.GetDirectoryName(Path.GetFullPath(_path))!;
+        if (string.Equals(Path.GetDirectoryName(Path.GetFullPath(file)), folder, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return Directory.EnumerateFiles(folder).Any(f =>
+            Path.GetFileName(f).Equals(Path.GetFileName(file), StringComparison.OrdinalIgnoreCase) && FileIdentity.SameFile(f, file));
+    }
 
     // forJournal: a journal note is waiting, and a cut-off key change leaves an index out of step
     // with the table in just the way the note will put right. Such an index is attached on
@@ -666,19 +681,32 @@ public sealed partial class DbfTable : IDisposable
 
     private bool _indexesNeedRebuild;
     private string? _mdxOutOfStep; // why the production .mdx didn't match the table at open
+    private bool _mdxCheckOwed; // it couldn't be checked at open (a lock, a journal note): the first write does it
+    private const int OutOfStepLooks = 5; // as for a .cdx
+    private static readonly TimeSpan OutOfStepPause = TimeSpan.FromMilliseconds(200);
 
     // A .mdx whose tags don't match the table (see MdxIndex.OutOfStep) stops writes until it's rebuilt,
     // as a .cdx does: a write would build on keys that are already wrong. Read under the table lock,
     // so a write another program has in progress isn't mistaken for damage.
     private void CheckMdxInStep()
     {
-        // A journal note (a change or batch cut off) is finished, or refused with its own reason, by the
-        // next write, which leaves the tags in step: that comes first.
-        if (_index is null || _allowUnmaintainedIndexes || _indexesNeedRebuild || _journalPending)
+        if (_index is null || _allowUnmaintainedIndexes || _indexesNeedRebuild)
             return;
+        // A journal note (a change or batch cut off) is finished, or refused with its own reason, by the
+        // next write: that comes first. It only puts right what it covers, so that write checks the rest.
+        if (_journalPending)
+        {
+            _mdxCheckOwed = true;
+            return;
+        }
         try
         {
             using var tableLock = Locks.Table();
+            if (_path is not null && DbfJournal.IsPending(_path))
+            {
+                _mdxCheckOwed = true; // noted while this waited for the lock
+                return;
+            }
             Refresh();
             // Every key is counted, by its leaves, on every writable open, as a .cdx is checked: an update
             // cut off mid-table leaves an extra key only a count finds (about 0.1 s for a million records
@@ -689,11 +717,52 @@ public sealed partial class DbfTable : IDisposable
         {
             _mdxOutOfStep = $"The .mdx index is damaged: {ex.Message}";
         }
-        catch (Exception ex) when (ex is DbfException or NotSupportedException or InvalidOperationException or KeyNotFoundException
-                                       or FormatException or ArgumentException or ArithmeticException)
+        catch (DbfException ex) when (ex.Code is DbfErrorCode.TableLocked or DbfErrorCode.RecordLocked)
         {
-            // The table is locked by another program, or a key expression can't be worked out here: the
-            // write path says so in its own words, and Check() reports what it can.
+            _mdxCheckOwed = true; // someone has a record open, perhaps for a long while: see CheckOwedMdx
+        }
+        catch (Exception ex) when (CantCheckMdx(ex))
+        {
+            // A key expression can't be worked out here: the write path says so in its own words, and
+            // Check() reports what it can.
+        }
+    }
+
+    private static bool CantCheckMdx(Exception ex) => ex is DbfException or NotSupportedException or InvalidOperationException or KeyNotFoundException
+        or FormatException or ArgumentException or ArithmeticException;
+
+    // The check an open couldn't make because another program held a lock, made by the first write. It
+    // doesn't wait for the whole table: that would turn every write away for as long as someone has a
+    // record open in the legacy app. The caller holds the header lock, which keeps other Thunder.Dbf
+    // writers out, and a legacy program's write in progress is over in a moment: so an index that stays out
+    // of step over several looks is damaged.
+    private void CheckOwedMdx()
+    {
+        if (!_mdxCheckOwed || _index is null)
+            return;
+        for (var look = 1; ; look++)
+        {
+            string? reason;
+            try
+            {
+                reason = _index.OutOfStep(this);
+            }
+            catch (InvalidDataException ex)
+            {
+                reason = $"The .mdx index is damaged: {ex.Message}";
+            }
+            catch (Exception ex) when (CantCheckMdx(ex))
+            {
+                reason = null; // as at open
+            }
+            if (reason is null || look == OutOfStepLooks)
+            {
+                _mdxOutOfStep = reason;
+                _mdxCheckOwed = false;
+                return;
+            }
+            Thread.Sleep(OutOfStepPause);
+            Refresh();
         }
     }
 
@@ -919,7 +988,11 @@ public sealed partial class DbfTable : IDisposable
     // here or in another Thunder.Dbf process, even when the index's counts still match the table.
     private void BeginDeferredIndexWrites()
     {
+        // As every write does first: records added since this table was opened are counted, so a note about
+        // one of them is finished rather than taken for a record that was never added.
+        Refresh();
         ReplayJournal(); // a note already waiting is dealt with first: the batch's own would hide it
+        CheckOwedMdx(); // while the index on disk is still the whole of it
         var begun = new List<IMaintainedIndex>();
         try
         {
@@ -1052,6 +1125,11 @@ public sealed partial class DbfTable : IDisposable
             if (lookInFolder && _path is not null)
                 _journalFileSeen = File.Exists(DbfJournal.PathFor(_path));
             ReplayJournal(lookForNote: _journalFileSeen); // a key change cut off in this or another process; every caller holds the header lock
+            if (_mdxCheckOwed)
+            {
+                CheckOwedMdx(); // after the replay, which puts right what its note covers
+                ThrowIfIndexesNeedRebuild();
+            }
         }
         catch
         {
@@ -1474,6 +1552,37 @@ public sealed partial class DbfTable : IDisposable
     }
 
     /// <summary>
+    /// The values a new record would read back with if <paramref name="values"/> were appended: numbers
+    /// rounded to the field's decimals, text as the code page holds it, blanks where the field can't hold
+    /// null. Writes nothing, and throws what <see cref="Append"/> would for a value that doesn't fit. A null
+    /// autoincrement value stays null, since the table only picks the number when it writes the record.
+    /// </summary>
+    public object?[] AsStored(params object?[] values)
+    {
+        values = (object?[])AllValues(values).Clone();
+        for (var i = 0; i < Fields.Count; i++)
+        {
+            var field = Fields[i];
+            if (i == Header.NullFlagsFieldIndex)
+                values[i] = null;
+            else if (DbfValueCodec.IsMemoField(field))
+            {
+                var memo = PrepareMemo(field, values[i]);
+                values[i] = memo.Data is null ? memo.Pointer
+                    : field.Type == 'M' && !field.IsBinary && memo.BlockType == DbfMemoFile.TextBlock ? Encoding.GetString(memo.Data)
+                    : memo.Data;
+            }
+            else if (values[i] is not null || (field.NullBit is null && !field.IsAutoIncrement))
+            {
+                var stored = new byte[field.Length];
+                DbfValueCodec.Encode(field, values[i], stored, _strictEncoding);
+                values[i] = DbfValueCodec.Decode(field, stored, Encoding);
+            }
+        }
+        return values;
+    }
+
+    /// <summary>
     /// Adds many records quickly: rows are written in sequence and the header is committed every
     /// <paramref name="commitEvery"/> rows and at the end, instead of after each one. If the process
     /// dies midway, the table holds every row up to the last commit. Returns the number of rows added.
@@ -1703,13 +1812,20 @@ public sealed partial class DbfTable : IDisposable
         var keys = PlanIndexChanges(current, MaintainedIndexes.IsEmpty ? null : Decode(index, _buffer.ToArray()));
 
         _memo?.FlushToDisk(ForcesWrites);
+        // Before the record: cut off between the two, a number is skipped. The other way round, the table
+        // would hand out again the number the record already has.
+        if (counters.Count > 0)
+        {
+            CommitCounters(counters);
+            FlushWrite(_stream);
+            CrashPoint?.Invoke("counters");
+        }
         var journaled = ChangeRecordAndKeys(keys, index + 1, () =>
         {
             Seek(index);
             _stream.Write(_buffer);
             FlushWrite(_stream);
         });
-        CommitCounters(counters);
         CommitAfterKeyChange(journaled);
     }
 
@@ -1916,6 +2032,8 @@ public sealed partial class DbfTable : IDisposable
             if ((changed is null || changed[i]) && DbfValueCodec.IsMemoField(Fields[i]))
                 pending.Add((i, PrepareMemo(Fields[i], values[i])));
         }
+        if (pending.Count > 1)
+            _memo?.EnsureRoomFor(pending.Where(p => p.Memo.Data is not null).Select(p => (p.Memo.Data!, p.Memo.BlockType)));
         foreach (var (i, memo) in pending)
         {
             var field = Fields[i];
@@ -2719,6 +2837,7 @@ public sealed partial class DbfTable : IDisposable
         CommitIndexes();
         _indexesNeedRebuild = false;
         _mdxOutOfStep = null;
+        _mdxCheckOwed = false;
         // Rebuilt from the table, so a note about these indexes is moot; one naming an index this
         // table doesn't keep stays for a process that does.
         if (_path is not null)

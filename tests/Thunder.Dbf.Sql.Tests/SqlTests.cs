@@ -241,29 +241,6 @@ public sealed class SqlTests : IDisposable
     }
 
     [Fact]
-    public void A_retry_after_a_failed_commit_adopts_the_rows_it_already_appended()
-    {
-        using var table = OpenChangelog();
-        var bridge = Bridge(table);
-        bridge.Sync();
-        Execute("insert into CHANGELOG (ID, USER, ACTION, OBJECTID, LEVEL) values (99, 'new-row', 1, 1, 1)");
-        bridge.Sync();
-        Assert.Equal(4, table.RecordCount);
-
-        // What a crash between the DBF append and the SQL commit leaves behind.
-        Execute("update CHANGELOG set _recno = null where ID = 99");
-        Execute("delete from _thunder_sync where recno = 4");
-
-        var retry = bridge.Sync();
-        Assert.Equal(1, retry.AddedToDbf);
-        Assert.Equal(0, retry.ToSql);
-        Assert.Equal(4, table.RecordCount);                        // not appended twice
-        Assert.Equal(1, Scalar("select count(*) from CHANGELOG where ID = 99"));
-        Assert.Equal(4, Scalar("select _recno from CHANGELOG where ID = 99"));
-        Assert.Equal(0, bridge.Sync().Changes);
-    }
-
-    [Fact]
     public void A_packed_table_is_refused_instead_of_paired_up_wrongly()
     {
         using var table = OpenChangelog();

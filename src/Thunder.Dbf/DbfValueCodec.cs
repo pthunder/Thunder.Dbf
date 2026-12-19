@@ -143,7 +143,7 @@ internal static class DbfValueCodec
                 var bytes = Trimmed(raw);
                 if (bytes.Length == 0)
                     return null;
-                if (int.TryParse(bytes, NumberStyles.None, CultureInfo.InvariantCulture, out var block))
+                if (TryMemoBlock(raw, out var block))
                     return block == 0 ? null : block;
                 throw new FormatException($"Field {field.Name} holds '{Encoding.ASCII.GetString(bytes)}', which isn't a memo block number.");
             }
@@ -318,14 +318,17 @@ internal static class DbfValueCodec
     }
 
     /// <summary>
-    /// A number as a decimal, a double or float taken as the number it prints as (its shortest
-    /// round-trip text: 1.23 is 1.23). .NET 11 converts a double to decimal exactly (1.23 becomes
+    /// A number as a decimal. A double or float that's a whole number is exactly that number: 123456792f
+    /// prints as 1.2345679E+08, which is another record's ID. Any other is taken as the number it prints
+    /// as (its shortest round-trip text: 1.23 is 1.23). .NET 11 converts a double to decimal exactly (1.23 becomes
     /// 1.2299999999999999822...), where earlier versions rounded to 15 digits; going through the text
     /// gives the number the caller wrote, on every runtime.
     /// </summary>
     internal static decimal ToDecimal(object value) => value switch
     {
         decimal d => d,
+        double d when IsWholeLong(d) => (long)d,
+        float f when IsWholeLong(f) => (long)f,
         double d => double.IsFinite(d)
             ? decimal.Parse(d.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture)
             : throw new OverflowException($"{d} has no decimal value."),
@@ -334,6 +337,8 @@ internal static class DbfValueCodec
             : throw new OverflowException($"{f} has no decimal value."),
         _ => Convert.ToDecimal(value, CultureInfo.InvariantCulture),
     };
+
+    private static bool IsWholeLong(double d) => Math.Abs(d) < 9.2e18 && d == Math.Truncate(d);
 
     private static string FormatNumber(DbfField field, object value)
     {
@@ -355,20 +360,27 @@ internal static class DbfValueCodec
             }
         }
 
-        // A double or float goes through its shortest round-trip text: the direct conversion to
-        // decimal keeps only 15 significant digits (7 for a float), so 9007199254740992 would lose its last.
-        var number = value switch
-        {
-            double d => decimal.Parse(d.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture),
-            float f => decimal.Parse(f.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture),
-            _ => Convert.ToDecimal(value, CultureInfo.InvariantCulture),
-        };
+        var number = ToDecimal(value);
         // Like FoxPro, a value whose whole part fits but whose decimals don't keeps as many decimals as
         // fit: N(10,2) stores 12345678.9 as "12345678.9". A whole part that doesn't fit still overflows.
         var text = number.ToString("F" + field.DecimalCount, CultureInfo.InvariantCulture);
         for (var decimals = field.DecimalCount - 1; text.Length > field.Length && decimals >= 0; decimals--)
             text = number.ToString("F" + decimals, CultureInfo.InvariantCulture);
         return text;
+    }
+
+    /// <summary>
+    /// The block number in a memo field's bytes: four binary ones, or digits with blanks or NULs around
+    /// them. False when there's none.
+    /// </summary>
+    internal static bool TryMemoBlock(ReadOnlySpan<byte> raw, out int block)
+    {
+        if (raw.Length == 4)
+        {
+            block = BinaryPrimitives.ReadInt32LittleEndian(raw);
+            return true;
+        }
+        return int.TryParse(Trimmed(raw), NumberStyles.None, CultureInfo.InvariantCulture, out block);
     }
 
     // A field's bytes without the blanks and NULs around them, as the old text-based reads trimmed them.

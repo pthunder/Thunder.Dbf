@@ -128,6 +128,25 @@ internal static class DbfValues
         return Convert.ToDecimal(left, CultureInfo.InvariantCulture).CompareTo(Convert.ToDecimal(right, CultureInfo.InvariantCulture));
     }
 
+    /// <summary>
+    /// A double or float that's to meet a field holding exact numbers, as the decimal it would be stored
+    /// as (see <see cref="DbfValueCodec.ToDecimal"/>), which is the key an index seek looks for too.
+    /// Compared as doubles instead, 9007199254740993 in the table would equal 9007199254740992. Left
+    /// alone when no decimal holds it.
+    /// </summary>
+    public static object? MeetingExact(DbfField? field, object? value)
+    {
+        if (field?.Type is not ('N' or 'F' or 'Y' or 'I') || value is not (double or float))
+            return value;
+        var number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+        if (!double.IsFinite(number) || Math.Abs(number) >= 7.9e28)
+            return value;
+        var exact = DbfValueCodec.ToDecimal(value);
+        // A fraction too small for a decimal comes back rounded.
+        return number == Math.Truncate(number)
+            || DbfValueCodec.SameDigits(Convert.ToString(value, CultureInfo.InvariantCulture)!, exact.ToString(CultureInfo.InvariantCulture)) ? exact : value;
+    }
+
     // Parses text into the type of `like`, for comparisons such as DATECOL > '2024-01-31'.
     private static object ParseLike(string text, object like)
     {
@@ -243,6 +262,7 @@ internal static class DbfValues
                     string s => int.Parse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture),
                     decimal d when d != decimal.Truncate(d) => throw Mismatch(field, value),
                     double d when d != Math.Truncate(d) => throw Mismatch(field, value),
+                    float f when f != MathF.Truncate(f) => throw Mismatch(field, value),
                     _ when IsNumber(value) => Convert.ToInt32(value, CultureInfo.InvariantCulture),
                     _ => throw Mismatch(field, value),
                 },

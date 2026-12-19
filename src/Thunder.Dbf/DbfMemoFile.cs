@@ -200,9 +200,11 @@ internal abstract class DbfMemoFile : IDisposable
             throw FreeChainDamagedException(); // before a byte is written
         var framed = Frame(data, blockType);
         // Allocate from the physical end of the file; never trust a stored pointer to say where that is.
-        var block = checked((int)Math.Max(FirstDataBlock, (Stream.Length + BlockSize - 1) / BlockSize));
+        var start = NextBlock;
         var blocksUsed = (framed.Length + BlockSize - 1) / BlockSize;
-        var newEnd = checked(block + blocksUsed);
+        EnsureFits(start + blocksUsed); // before a byte is written
+        var block = (int)start;
+        var newEnd = block + blocksUsed;
 
         Stream.Position = (long)block * BlockSize;
         Stream.Write(framed);
@@ -211,6 +213,24 @@ internal abstract class DbfMemoFile : IDisposable
         MoveEndOfFile(block, newEnd);
         Stream.Flush();
         return block;
+    }
+
+    private long NextBlock => Math.Max(FirstDataBlock, (Stream.Length + BlockSize - 1) / BlockSize);
+
+    /// <summary>Throws if these memos don't all fit, so a record's first one isn't written when its second can't be.</summary>
+    public void EnsureRoomFor(IEnumerable<(byte[] Data, int BlockType)> memos)
+    {
+        var end = NextBlock;
+        foreach (var (data, blockType) in memos)
+            end += (Frame(data, blockType).Length + BlockSize - 1) / BlockSize;
+        EnsureFits(end);
+    }
+
+    private void EnsureFits(long endBlock)
+    {
+        if (endBlock * BlockSize > MaxFileBytes)
+            throw new DbfException(DbfErrorCode.InvalidValue, "The memo file has reached the 2 GB size dBASE and FoxPro can handle, so this memo doesn't fit.",
+                "Pack the table in the legacy app (PACK MEMO in FoxPro) to take out memos no record uses any more, or archive older records, before adding more.");
     }
 
     public void FlushToDisk(bool toDisk = true) => DbfTable.FlushToDisk(Stream, toDisk);
