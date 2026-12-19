@@ -47,6 +47,7 @@ A hardening release, most of it for the two-way SQL bridge (`DbfBridge`), the re
 - **A query gives the same rows with and without an index** when a `double` parameter meets whole numbers above 2^53. `UPDATE` and `DELETE` choose their records the same way.
 - **The web service's backups include the table's `.cpg`**, without which accented text read back wrong, and its `.ndx`, `.ntx` and `.idx` indexes of the same name.
 - **A line cut short in the web service's write journal no longer garbles the entry after it.**
+- **The web service no longer uses a `Microsoft.Bcl.Cryptography` with a known denial-of-service flaw** (CVE-2026-128145). A sign-in package brought in 10.0.2; it's now 11.0.1. The NuGet packages never used it.
 
 ### Added
 
