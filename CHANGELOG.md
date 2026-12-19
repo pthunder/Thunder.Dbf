@@ -10,12 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-A hardening release for the two-way SQL bridge (`DbfBridge`). Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.
+A hardening release, most of it for the two-way SQL bridge (`DbfBridge`), the rest for what a crash, a held lock or a full file leaves behind. Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.
 
 **Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. These things behave differently:
 - A sync is refused when the mirror table is gone but the bridge remembers its rows, and when none of the rows the mirror had are left. If your application really does empty a bridged table, set `AllowEmptyMirror = true`.
 - A sync is refused when the DBF's records look as if a `PACK` had moved them. If you know the table wasn't packed, set `AllowMovedRecords = true` for one sync.
 - A DBF record is no longer taken for a new SQL row just because their values match: the two become two rows. A 0.5.0 sync cut off between its DBF append and its SQL commit left no note to finish by, so run one clean sync with 0.5.0 before upgrading, and don't run 0.5.0 and this version against the same table.
+- In the ADO.NET provider, a `double` or `float` parameter meets an N, F, Y or I column the same way it is stored there, with or without an index. A whole number is exactly that number, so 9007199254740992.0 no longer also finds 9007199254740993, and any other is the decimal it prints as, so 1.23f finds 1.23.
+- A whole `float` above 16,777,216 (or `double` above 9,007,199,254,740,992) is now stored in an N, F or Y field as its exact value. Earlier versions stored what it prints as: 123456792f became 123456790. Rows already written that way keep the number they have.
+- In the ADO.NET provider, a `float` with a fraction is refused by an I column, as a `double` is. It was rounded without a word.
 - The migrator clears a table's rows from `_thunder_sync` when it creates that table, so there's no need to do it by hand after `ReplaceExisting`.
 
 ### Fixed
@@ -34,6 +37,16 @@ A hardening release for the two-way SQL bridge (`DbfBridge`). Several of these b
   - a double of minus zero, with which `SqlWins` kept undoing the legacy app's edits to that record;
   - a text memo stored in a block marked as a picture, which became the words `System.Byte[]`.
 - **On SQL Server, dates, times and empty binary fields are sent with their own types.** Left to the driver's guess, a date before 1753 couldn't be sent, milliseconds were rounded, and an empty binary memo, general or picture field was refused. Not yet run against a live SQL Server.
+- **An `.mdx` that couldn't be checked when the table opened is checked by the first write.** If any record was locked at that moment, or a journal note was waiting to be finished, the check for a cut-off write was skipped for good, and writes went on into an index missing keys. A record someone keeps open in the legacy app still doesn't stop writes to the others.
+- **An index is never kept twice.** `MaintainIndex` on an index the table already kept, named through another spelling of its folder (a link, say), attached it a second time, and the two copies wrote over each other's changes.
+- **A `DeferIndexWrites` batch finishes an append that was cut off after its table was opened.** It cleared the journal's note about that append without adding the missing key, so the record couldn't be found through the index.
+- **An autoincrement number given by hand can't be handed out again.** A crash between writing the record and moving the table's next number on left the number free, and the next append used it a second time. The next number is now written first.
+- **A cut-off memo is noticed whatever its pointer is padded with.** dBASE III memo pointers padded with NULs read correctly but were skipped by the check for a memo that lost its end, so the next memo written became part of the old one.
+- **A memo file no longer grows past 2 GB**, which dBASE and FoxPro can't open. The memo is refused before anything is written.
+- **A `.cdx` of the same name in another folder doesn't stand in for the table's own.** Attaching one with `MaintainIndex` lifted the refusal to write while the table's own index was missing or out of step.
+- **A query gives the same rows with and without an index** when a `double` parameter meets whole numbers above 2^53. `UPDATE` and `DELETE` choose their records the same way.
+- **The web service's backups include the table's `.cpg`**, without which accented text read back wrong, and its `.ndx`, `.ntx` and `.idx` indexes of the same name.
+- **A line cut short in the web service's write journal no longer garbles the entry after it.**
 
 ### Added
 

@@ -63,10 +63,34 @@ public sealed class WriteJournal
         var line = JsonSerializer.SerializeToUtf8Bytes(entry, JsonOptions);
         lock (_lock)
         {
+            var cutOff = EndsMidLine();
             using var stream = new FileStream(Path, FileMode.Append, FileAccess.Write, FileShare.Read);
+            if (cutOff)
+                stream.WriteByte((byte)'\n');
             stream.Write(line);
             stream.WriteByte((byte)'\n');
             stream.Flush(flushToDisk: true);
+        }
+    }
+
+    // Whether the last line was cut off (a power cut, a full disk). This entry then starts a line of its
+    // own, and the part line stays as it is: on the same line, neither could be read.
+    private bool EndsMidLine()
+    {
+        try
+        {
+            // Looked at before it's opened: a pipe has no length, and opening one to read could wait, or take data from it.
+            if (new FileInfo(Path) is not { Exists: true, Length: > 0 })
+                return false;
+            using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
+            if (!stream.CanSeek || stream.Length == 0)
+                return false;
+            stream.Position = stream.Length - 1;
+            return stream.ReadByte() != '\n';
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or UnauthorizedAccessException)
+        {
+            return false; // not there yet, or this account may add to the journal but not read it
         }
     }
 

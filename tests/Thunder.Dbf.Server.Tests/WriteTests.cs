@@ -306,4 +306,96 @@ public sealed class WriteTests : IDisposable
         var staff = await (await client.GetAsync("/tables/STAFF/records?take=1")).Json();
         Assert.Equal("Ada", staff.GetProperty("records")[0].GetProperty("NAME").GetString());
     }
+
+    // ---- what a restore and an audit rely on ---------------------------------------------------
+
+    [Fact]
+    public async Task The_backup_keeps_what_says_how_the_text_is_read()
+    {
+        var path = Path.Combine(_harness.DataFolder, "TEXT.dbf");
+        DbfTable.Create(path, [DbfFieldDefinition.Character("NAME", 16)]).Dispose();
+        File.WriteAllText(Path.ChangeExtension(path, ".cpg"), "UTF-8");
+        using (var table = DbfTable.Open(path, writable: true))
+            table.Append("Caf\u00e9");
+
+        using var store = new TableStore(Options("TEXT"), new HostEnvironment(_harness.Root), Microsoft.Extensions.Logging.Abstractions.NullLogger<TableStore>.Instance);
+        await store.WriteAsync("TEXT", t => t.Append("Paris"), default);
+
+        var backup = Directory.GetFiles(store.BackupFolder, "TEXT.dbf", SearchOption.AllDirectories).Single();
+        using var restored = DbfTable.Open(backup);
+        Assert.Equal("Caf\u00e9", restored.Read(0)[0]);
+    }
+
+    [Fact]
+    public void A_journal_line_cut_off_by_a_crash_doesnt_take_the_next_one_with_it()
+    {
+        var journal = new WriteJournal(Options("STAFF"), new HostEnvironment(_harness.Root));
+        JournalEntry Entry(string status) => new(DateTimeOffset.UtcNow, "writer", "STAFF", 1, "insert", null, null, null, status);
+        journal.Append(Entry("done"));
+        File.AppendAllText(journal.Path, "{\"time\":\"cut");
+
+        var restarted = new WriteJournal(Options("STAFF"), new HostEnvironment(_harness.Root));
+        restarted.EnsureWritable();
+        restarted.Append(Entry("intent"));
+        restarted.Append(Entry("done"));
+
+        var lines = File.ReadAllLines(journal.Path);
+        Assert.Equal(4, lines.Length);
+        Assert.Equal("{\"time\":\"cut", lines[1]); // kept as it was, on a line of its own
+        Assert.Equal(["done", "intent", "done"], lines.Where((_, i) => i != 1).Select(l => JsonDocument.Parse(l).RootElement.GetProperty("status").GetString()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_backup_leaves_out_an_index_that_is_a_link(bool targetExists)
+    {
+        if (OperatingSystem.IsWindows())
+            return; // making a link there needs a privilege
+        var outside = Path.Combine(_harness.Root, "secret.txt");
+        if (targetExists)
+            File.WriteAllText(outside, "outside the data folder");
+        File.CreateSymbolicLink(Path.Combine(_harness.DataFolder, "STAFF.idx"), outside);
+
+        var options = Options("STAFF");
+        options.Value.Tables["STAFF"].AllowUnmaintainedIndexes = true;
+        using var store = new TableStore(options, new HostEnvironment(_harness.Root), Microsoft.Extensions.Logging.Abstractions.NullLogger<TableStore>.Instance);
+        await store.WriteAsync("STAFF", t => { t.Delete(0); return 0; }, default);
+
+        var backup = Assert.Single(Directory.GetDirectories(store.BackupFolder));
+        Assert.DoesNotContain(Directory.GetFiles(backup), f => f.Contains(".idx", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(2, Directory.GetFiles(backup).Length);
+    }
+
+    [Fact]
+    public async Task A_cpg_that_cant_be_read_doesnt_stop_writes_when_a_code_page_is_configured()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return; // no file mode to take away, or a user it doesn't stop
+        var cpg = Path.Combine(_harness.DataFolder, "STAFF.cpg");
+        File.WriteAllText(cpg, "1252");
+        File.SetUnixFileMode(cpg, UnixFileMode.None);
+
+        var options = Options("STAFF");
+        options.Value.Data.CodePage = 1252;
+        using var store = new TableStore(options, new HostEnvironment(_harness.Root), Microsoft.Extensions.Logging.Abstractions.NullLogger<TableStore>.Instance);
+        await store.WriteAsync("STAFF", t => { t.Delete(0); return 0; }, default);
+        Assert.Equal(2, Directory.GetFiles(Assert.Single(Directory.GetDirectories(store.BackupFolder))).Length);
+    }
+
+    private Microsoft.Extensions.Options.IOptions<ThunderOptions> Options(string table) => Microsoft.Extensions.Options.Options.Create(new ThunderOptions
+    {
+        Data = new() { Folder = _harness.DataFolder, ReadOnly = false },
+        Tables = { [table] = new() { AllowWrites = true } },
+        Journal = new() { Path = _harness.JournalPath },
+        Backups = new() { Folder = _harness.BackupFolder },
+    });
+
+    private sealed class HostEnvironment(string folder) : Microsoft.Extensions.Hosting.IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = "Development";
+        public string ApplicationName { get; set; } = "Tests";
+        public string ContentRootPath { get; set; } = folder;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
+    }
 }

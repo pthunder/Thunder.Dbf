@@ -476,7 +476,7 @@ internal sealed class DbfQuery : IDisposable
             }
             case SqlCompare compare:
             {
-                var (left, right) = (Operand(compare.Left), Operand(compare.Right));
+                var (left, right) = (Operand(compare.Left, compare.Right), Operand(compare.Right, compare.Left));
                 Func<int, bool> test = compare.Operator switch
                 {
                     "=" => c => c == 0,
@@ -493,7 +493,8 @@ internal sealed class DbfQuery : IDisposable
         }
     }
 
-    private Func<DbfRecord, object?> Operand(SqlOperand operand)
+    // other: what it's compared with, if anything.
+    private Func<DbfRecord, object?> Operand(SqlOperand operand, SqlOperand? other = null)
     {
         if (operand is SqlColumn column)
         {
@@ -503,6 +504,8 @@ internal sealed class DbfQuery : IDisposable
             return Getter(bound);
         }
         var value = Constant(operand); // parameters are read once, not per row
+        if (other is SqlColumn met)
+            value = DbfValues.MeetingExact(Resolve(met.Name).Field, value);
         return _ => value;
     }
 
@@ -532,6 +535,7 @@ internal sealed class DbfQuery : IDisposable
                 : default)
             .Where(e => e.Item1 is not null)
             .Select(e => (Column: Resolve(e.Item1.Name), Value: Constant(e.Item2)))
+            .Select(e => (e.Column, Value: DbfValues.MeetingExact(e.Column.Field, e.Value))) // the number the scan compares with
             .ToList();
 
         // 1. WHERE _RECNO = n reads one record.
@@ -648,7 +652,7 @@ internal sealed class DbfQuery : IDisposable
             return (tag.KeyType, value) switch
             {
                 ('C', string s) => s.TrimEnd(' '),
-                ('N', double or float) => value,
+                ('N', double or float) => null, // too big or small for a decimal (see MeetingExact): only a scan compares it the same way
                 ('N', string s) => decimal.Parse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture),
                 ('N', bool) => null,
                 ('N', _) => Convert.ToDecimal(value, CultureInfo.InvariantCulture),
