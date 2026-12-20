@@ -8,6 +8,7 @@
 
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Thunder.Dbf;
 
@@ -58,6 +59,34 @@ internal static class FileIdentity
         var named = StatOf(path, abi);
         return named is not null && Key(open, abi) == Key(named, abi);
     }
+
+    /// <summary>True when two paths name one file, through a link or another spelling of its folder. False when they don't, or it can't be told.</summary>
+    internal static bool SameFile(string path, string other)
+    {
+        if (OperatingSystem.IsWindows())
+            return WindowsKey(path) is { } key && WindowsKey(other) == key;
+        return Proven.Value is { } abi && StatOf(path, abi) is { } a && StatOf(other, abi) is { } b && Key(a, abi) == Key(b, abi);
+    }
+
+    // The volume's serial number and the file's index on it. Opened for neither reading nor writing,
+    // which works whatever other handles share.
+    private static (uint Volume, ulong Index)? WindowsKey(string path)
+    {
+        const uint ShareAll = 7, OpenExisting = 3;
+        using var handle = CreateFile(path, 0, ShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        var information = new byte[52]; // BY_HANDLE_FILE_INFORMATION
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, information))
+            return null;
+        var index = (ulong)BinaryPrimitives.ReadUInt32LittleEndian(information.AsSpan(44)) << 32 | BinaryPrimitives.ReadUInt32LittleEndian(information.AsSpan(48));
+        return index == 0 ? null : (BinaryPrimitives.ReadUInt32LittleEndian(information.AsSpan(28)), index);
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, [Out] byte[] information);
 
     /// <summary>True when this process reads inodes, so <see cref="Same"/> never answers null.</summary>
     internal static bool Available => !OperatingSystem.IsWindows() && Proven.Value is not null;

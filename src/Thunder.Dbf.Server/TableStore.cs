@@ -18,7 +18,12 @@ namespace Thunder.Dbf.Server;
 /// </summary>
 public sealed class TableStore : IDisposable
 {
-    private static readonly string[] BackedUpExtensions = [".dbf", ".dbt", ".fpt", ".mdx", ".cdx"];
+    // With the .cpg, which says how the table's text is read, and every index kept up to date by name.
+    private static readonly string[] BackedUpExtensions = [".dbf", ".dbt", ".fpt", ".mdx", ".cdx", ".ndx", ".ntx", ".idx", ".cpg"];
+
+    // Indexes the library doesn't check for links when it opens the table. They're rebuilt from the
+    // table, so one that's a link (perhaps out of the folder) or can't be read is left out, not a reason to refuse the write.
+    private static readonly string[] RebuildableExtensions = [".ndx", ".ntx", ".idx"];
 
     private readonly ThunderOptions _options;
     private readonly ILogger<TableStore> _logger;
@@ -150,7 +155,7 @@ public sealed class TableStore : IDisposable
         return gate;
     }
 
-    // Copies the table and its memo and index files. The table lock (the one dBASE takes for a
+    // Copies the table and its memo, index and code page files. The table lock (the one dBASE takes for a
     // whole-file operation) keeps the legacy app from writing mid-copy, so the .dbf, memo and index
     // copies agree with each other. Each file is copied under a .partial name and only renamed once
     // all of them are complete, so a backup folder never holds a half-copied table.
@@ -173,11 +178,25 @@ public sealed class TableStore : IDisposable
             {
                 foreach (var source in files)
                 {
+                    FileStream input;
+                    try
+                    {
+                        if (RebuildableExtensions.Contains(Path.GetExtension(source), StringComparer.OrdinalIgnoreCase) && new FileInfo(source).LinkTarget is not null)
+                        {
+                            _logger.LogWarning("Left the index {File} out of the backup of {Table}: it's a link.", Path.GetFileName(source), table);
+                            continue;
+                        }
+                        input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && CanLeaveOut(source))
+                    {
+                        _logger.LogWarning(ex, "Left {File} out of the backup of {Table}: it can't be read.", Path.GetFileName(source), table);
+                        continue;
+                    }
+                    inputs.Add(input);
                     var final = Path.Combine(target, Path.GetFileName(source));
                     var partial = final + ".partial";
                     staged.Add((partial, final));
-                    var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    inputs.Add(input);
                     using var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     input.CopyTo(output);
                     output.Flush(flushToDisk: true);
@@ -197,8 +216,13 @@ public sealed class TableStore : IDisposable
             foreach (var input in inputs)
                 input.Dispose();
         }
-        _logger.LogInformation("Backed up {Table} ({Count} files) to {Folder} before its first write.", table, files.Count, target);
+        _logger.LogInformation("Backed up {Table} ({Count} files) to {Folder} before its first write.", table, staged.Count, target);
     }
+
+    // A configured code page is used instead of the .cpg, so the table opens and writes without reading it.
+    private bool CanLeaveOut(string file) =>
+        RebuildableExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)
+        || (_reader.Options.Encoding is not null && Path.GetExtension(file).Equals(".cpg", StringComparison.OrdinalIgnoreCase));
 
     // One folder per run, named for when the first backup happened: backups/20261030-141500Z/.
     private string RunBackupFolder()

@@ -60,6 +60,15 @@ public abstract class SqlDialect
     /// <summary>The SQL type for binary memo, general and picture fields.</summary>
     public virtual string BinaryType => "bytea";
 
+    // Whether "CUST" and "cust", quoted, are the same table.
+    internal virtual bool NamesIgnoreCase => true;
+
+    /// <summary>The longest text, in UTF-8 bytes, that comes back whole with a NUL in it. Longer text is cut at the NUL.</summary>
+    internal virtual int WholeTextWithNul => int.MaxValue;
+
+    // The parameter type to send a field's value as, where the driver's own guess would change it.
+    internal virtual System.Data.DbType? ParameterTypeFor(DbfField field) => null;
+
     /// <summary>A value as the database driver wants it.</summary>
     public virtual object ToDatabase(object? value) => value switch
     {
@@ -77,7 +86,8 @@ public abstract class SqlDialect
         return field.Type switch
         {
             'C' => System.Convert.ToString(value, CultureInfo.InvariantCulture),
-            'M' when !field.IsBinary => System.Convert.ToString(value, CultureInfo.InvariantCulture),
+            'M' when !field.IsBinary => value is byte[] ? value : System.Convert.ToString(value, CultureInfo.InvariantCulture),
+            'N' when value is string or double or float => NumberFrom(System.Convert.ToString(value, CultureInfo.InvariantCulture)!),
             'N' or 'Y' => value switch
             {
                 string s => decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture),
@@ -108,6 +118,17 @@ public abstract class SqlDialect
         };
     }
 
+    /// <summary>
+    /// A number as an N field reads it: a decimal when that holds it, and otherwise a double (1.5E+30 is
+    /// too big for a decimal, and 1.5E-30 would become 0).
+    /// </summary>
+    internal static object NumberFrom(string text)
+    {
+        var number = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+        return decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var exact)
+            && double.Parse(exact.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture) == number ? exact : number;
+    }
+
     private sealed class SqliteDialect : SqlDialect
     {
         public override string Name => "SQLite";
@@ -115,6 +136,7 @@ public abstract class SqlDialect
         public override string IdentityColumn(string name) => $"{Quote(name)} integer primary key autoincrement";
         public override string BooleanType => "integer";
         public override string BinaryType => "blob";
+        internal override int WholeTextWithNul => 512; // Microsoft.Data.Sqlite
 
         // SQLite has no date or exact decimal types: dates travel as ISO text, decimals as text,
         // so nothing is rounded through a double.
@@ -148,6 +170,15 @@ public abstract class SqlDialect
         public override string TextType => "nvarchar(max)";
         public override string BinaryType => "varbinary(max)";
 
+        // Left to guess, SqlClient sends a DateTime as the old datetime type, which starts in 1753 and
+        // rounds to 1/300 second, and a null as nvarchar, which a varbinary column refuses.
+        internal override System.Data.DbType? ParameterTypeFor(DbfField field) => field.Type switch
+        {
+            'D' => System.Data.DbType.Date,
+            'T' => System.Data.DbType.DateTime2,
+            _ => TypeFor(field) == BinaryType ? System.Data.DbType.Binary : null,
+        };
+
         public override string TypeFor(DbfField field) => field.Type switch
         {
             'C' => $"nvarchar({field.Length})",
@@ -164,5 +195,6 @@ public abstract class SqlDialect
         public override string Quote(string identifier) => "\"" + identifier.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
         public override string IdentityColumn(string name) => $"{Quote(name)} integer generated always as identity primary key";
         public override string BooleanType => "boolean";
+        internal override bool NamesIgnoreCase => false;
     }
 }
