@@ -33,6 +33,8 @@ The types used:
 
 SQLite has no exact decimal or date type, so those travel as text and nothing is rounded through a double. `F` fields are doubles in SQL, so one with more than 15 digits may look rounded there; the bridge knows that, and leaves the DBF's digits alone unless the SQL value is changed.
 
+A datetime within a millisecond of a whole second reads from a DBF as that second, because Visual FoxPro often stores whole seconds a millisecond short. So if a time is changed in SQL to 03:04:05.999, the DBF reads it as 03:04:06, and the next sync brings SQL to 03:04:06 too; a time ending in .001 moves back to its whole second the same way. Other milliseconds are kept.
+
 ## Migrate: one shot
 
 ```csharp
