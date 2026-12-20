@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 A hardening release, most of it for the two-way SQL bridge (`DbfBridge`), the rest for what a crash, a held lock or a full file leaves behind. Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.
 
 **Upgrading from 0.5.0:** nothing in the public API was removed, and existing mirrors and `_thunder_sync` tables keep working. These things behave differently:
