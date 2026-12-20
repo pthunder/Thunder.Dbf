@@ -189,6 +189,87 @@ public sealed class BridgeSafetyTests : IDisposable
         AssertInStep(table, "Alice 1", "Carol 3");
     }
 
+    [Theory]
+    [InlineData(1)] // noted, but not written
+    [InlineData(2)] // written, but not recorded in SQL
+    public void A_cut_off_syncs_own_writes_dont_look_like_a_pack(int commit)
+    {
+        using var table = Open();
+        Sql("update T set NAME = case _recno when 1 then 'Bob' else 'Chris' end, AMT = case _recno when 1 then '2' else '3' end");
+        if (commit == 2)
+            CutOffAtCommit(table, 2);
+        else
+            CutOffAfterCommit(table, 1);
+        Assert.Equal(commit == 2 ? "Bob" : "Alice", table.Read(0)["NAME"]);
+
+        Bridge(table).Sync();
+        AssertInStep(table, "Bob 2", "Chris 3");
+    }
+
+    [Fact]
+    public void A_pack_after_a_cut_off_sync_is_still_refused()
+    {
+        using (var table = Open())
+        {
+            table.Append("Carol", 3m);
+            table.Append("Dave", 4m);
+            Bridge(table).Sync();
+            Sql("update T set NAME = 'Ann' where _recno = 1");
+            CutOffAtCommit(table, 2);
+            table.Delete(1);
+        }
+        using var packed = Open(exclusive: true);
+        packed.Pack();
+        packed.Append("Erin", 5m);
+        var error = Assert.Throws<DbfException>(() => Bridge(packed).Sync());
+        Assert.Contains("looks packed", error.Message);
+        Assert.Equal(["Ann 1", "Carol 3", "Dave 4", "Erin 5"], Live(packed));
+    }
+
+    [Fact]
+    public void A_noted_write_doesnt_hide_a_pack_that_left_the_same_values_there()
+    {
+        using (var table = Open())
+        {
+            table.Append("Carol", 3m);
+            Bridge(table).Sync();
+            Sql("update T set NAME = 'Carol', AMT = '3' where _recno = 2");
+            CutOffAfterCommit(table, 1); // noted, but never written
+            table.Delete(0);
+        }
+        using var packed = Open(exclusive: true);
+        packed.Pack();
+        packed.Append("Dave", 4m);
+        Sql("delete from T where _recno = 2"); // Bob, whose record number is Carol's now
+        var error = Assert.Throws<DbfException>(() => Bridge(packed).Sync());
+        Assert.Contains("looks packed", error.Message);
+        Assert.Equal(["Bob 2", "Carol 3", "Dave 4"], Live(packed));
+    }
+
+    [Theory]
+    [InlineData(false)] // the write that copies Carol was noted only
+    [InlineData(true)]  // it was made, but not recorded in SQL
+    public void A_pack_whose_only_sign_is_a_noted_write_is_refused(bool written)
+    {
+        using (var table = Open())
+        {
+            table.Append("Carol", 3m);
+            Bridge(table).Sync();
+            Sql("update T set NAME = 'Carol', AMT = '3' where _recno = 2");
+            if (written)
+                CutOffAtCommit(table, 2);
+            else
+                CutOffAfterCommit(table, 1);
+            table.Delete(1);
+        }
+        using var packed = Open(exclusive: true);
+        packed.Pack();
+        packed.Append("Kate", 9m);
+        Sql("delete from T where _recno = 3"); // Carol, whose record number is Kate's now
+        Assert.Throws<DbfException>(() => Bridge(packed, DbfConflictPolicy.SqlWins).Sync());
+        Assert.Equal(["Alice 1", "Carol 3", "Kate 9"], Live(packed));
+    }
+
     [Fact]
     public void Edits_that_look_just_like_a_pack_can_be_allowed()
     {
@@ -325,6 +406,12 @@ public sealed class BridgeSafetyTests : IDisposable
     }
 
     // Syncs through a connection whose given commit fails; between the sync's two transactions, meanwhile runs.
+    private void CutOffAfterCommit(DbfTable table, int commit)
+    {
+        using var connection = new HookedConnection(_sqlite) { AfterCommit = number => { if (number == commit) throw new CutOffException(); } };
+        Assert.Throws<CutOffException>(() => new DbfBridge(table, connection, SqlDialect.Sqlite, "T").Sync());
+    }
+
     private void CutOffAtCommit(DbfTable table, int commit, DbfConflictPolicy policy = DbfConflictPolicy.DbfWins, Action? meanwhile = null, string name = "T")
     {
         using var connection = new HookedConnection(_sqlite)
@@ -615,6 +702,37 @@ public sealed class BridgeSafetyTests : IDisposable
         Assert.Equal(0, bridge.Sync().Changes);
         for (var i = 0; i < stored.Length; i++)
             Assert.Equal([.. stored[i][..3], "edited"], table.Read(i).Values.Take(4));
+    }
+
+    [Theory]
+    [InlineData(1, 'y')]
+    [InlineData(510, 'y')]   // 512 bytes with the X and the NUL: the longest the SQLite driver returns whole
+    [InlineData(255, 'é')]
+    public void An_edit_after_a_NUL_is_carried_over(int length, char fill)
+    {
+        using var table = DbfTable.Create(Path.Combine(_dir.FullName, "NUL.dbf"), DbfTableFormat.VisualFoxPro, [DbfFieldDefinition.Memo("NOTE")]);
+        var end = new string(fill, length);
+        table.Append("X\0" + end);
+        var bridge = Bridge(table, name: "NUL");
+        bridge.Sync();
+        Assert.Equal(0, bridge.Sync().Changes);
+
+        Sql($"update NUL set NOTE = 'X' || char(0) || '{end[1..]}z'");
+        Assert.Equal(1, bridge.Sync().ToDbf);
+        Assert.Equal("X\0" + end[1..] + "z", table.Read(0)["NOTE"]);
+        Assert.Equal(0, bridge.Sync().Changes);
+    }
+
+    [Fact]
+    public void Text_one_byte_past_what_the_driver_returns_whole_isnt_taken_for_an_edit()
+    {
+        using var table = DbfTable.Create(Path.Combine(_dir.FullName, "NUL.dbf"), DbfTableFormat.VisualFoxPro, [DbfFieldDefinition.Memo("NOTE")]);
+        var note = "X\0" + new string('y', 511);
+        table.Append(note);
+        var bridge = Bridge(table, DbfConflictPolicy.SqlWins, name: "NUL");
+        bridge.Sync();
+        Assert.Equal(0, bridge.Sync().Changes);
+        Assert.Equal(note, table.Read(0)["NOTE"]);
     }
 
     [Fact]

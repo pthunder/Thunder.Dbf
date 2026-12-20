@@ -212,17 +212,17 @@ internal sealed class SqlTable
         Fingerprint(deleted, values.Select((v, i) => Comparable(Fields[i], v)).ToArray());
 
     /// <summary>Whether a DBF value and a SQL value of this field are the same, as far as SQL can tell.</summary>
-    public static bool SameInSql(DbfField field, object? dbf, object? sql) =>
+    public bool SameInSql(DbfField field, object? dbf, object? sql) =>
         dbf is null || sql is null ? dbf is null && sql is null
             : Canonical(field, Comparable(field, dbf)!) == Canonical(field, Comparable(field, sql)!);
 
     // What's left of a value once SQL has held it. A float field is a double there (9007199254740993 comes
-    // back as 9007199254740992), and text with a NUL in it may come back cut at the NUL (the SQLite driver
-    // does that to long text), so only the part before the NUL is compared.
-    private static object? Comparable(DbfField field, object? value) => value switch
+    // back as 9007199254740992), and long text with a NUL in it comes back from the SQLite
+    // driver cut at the NUL, so only the part before the NUL is compared. Shorter text comes back whole.
+    private object? Comparable(DbfField field, object? value) => value switch
     {
         decimal d when field.Type == 'F' => Nearest(d),
-        string text when text.Contains('\0') => text[..text.IndexOf('\0')],
+        string text when text.Contains('\0') && Encoding.UTF8.GetByteCount(text) > _dialect.WholeTextWithNul => text[..text.IndexOf('\0')],
         _ => value,
     };
 

@@ -63,6 +63,9 @@ public abstract class SqlDialect
     // Whether "CUST" and "cust", quoted, are the same table.
     internal virtual bool NamesIgnoreCase => true;
 
+    /// <summary>The longest text, in UTF-8 bytes, that comes back whole with a NUL in it. Longer text is cut at the NUL.</summary>
+    internal virtual int WholeTextWithNul => int.MaxValue;
+
     // The parameter type to send a field's value as, where the driver's own guess would change it.
     internal virtual System.Data.DbType? ParameterTypeFor(DbfField field) => null;
 
@@ -133,6 +136,7 @@ public abstract class SqlDialect
         public override string IdentityColumn(string name) => $"{Quote(name)} integer primary key autoincrement";
         public override string BooleanType => "integer";
         public override string BinaryType => "blob";
+        internal override int WholeTextWithNul => 512; // Microsoft.Data.Sqlite
 
         // SQLite has no date or exact decimal types: dates travel as ISO text, decimals as text,
         // so nothing is rounded through a double.

@@ -124,7 +124,7 @@ public sealed class DbfBridge
             RefuseShrunk(memory, byRecno);
             var prints = memory.Count == 0 ? null : CurrentPrints(_sql.Fingerprint);
             if (!AllowMovedRecords)
-                RefuseMoved(memory, byRecno, prints);
+                RefuseMoved(memory, byRecno, prints, notes);
             RefuseEmptied(memory, byRecno, prints);
 
             if (notes.Count > 0)
@@ -244,7 +244,7 @@ public sealed class DbfBridge
     // The fields a SQL row would change in a record. A value SQL can't hold exactly, and nobody changed, isn't
     // one of them, and neither is an autoincrement number SQL hasn't learned yet.
     private IEnumerable<int> Changes(object?[] dbfValues, SqlRow row) =>
-        Enumerable.Range(0, _sql.Fields.Count).Where(i => !SqlTable.SameInSql(_sql.Fields[i], dbfValues[i], row.Values[i])
+        Enumerable.Range(0, _sql.Fields.Count).Where(i => !_sql.SameInSql(_sql.Fields[i], dbfValues[i], row.Values[i])
             && !(row.Values[i] is null && _sql.Fields[i].IsAutoIncrement));
 
     private string AfterUpdate(DbfRecord record, object?[] dbfValues, SqlRow row)
@@ -448,10 +448,8 @@ public sealed class DbfBridge
             // The record looks as the bridge was going to leave it (or its fields do, and the delete mark was
             // to follow), so this is the bridge's write and not an edit in the legacy app.
             var record = _table.Read(note.Recno - 1);
-            var values = _sql.ValuesOf(record, _table);
-            if (_sql.Fingerprint(record.IsDeleted, values) == note.Print
-                || (note.ChangesFlag && _sql.Fingerprint(!record.IsDeleted, values) == note.Print))
-                _memory.Remember(note.Recno, _sql.Fingerprint(record.IsDeleted, values), Edited, transaction);
+            if (IsAsNoted(record, note))
+                _memory.Remember(note.Recno, _sql.Fingerprint(record.IsDeleted, _sql.ValuesOf(record, _table)), Edited, transaction);
         }
 
         // An appended row is the first record that looks like it and isn't paired yet, from the first number
@@ -488,6 +486,13 @@ public sealed class DbfBridge
                 _memory.Remember(record.RecordNumber, _sql.Fingerprint(record.IsDeleted, _sql.ValuesOf(record, _table)), Edited, transaction);
             }
         }
+    }
+
+    private bool IsAsNoted(DbfRecord record, SyncMemory.Note change)
+    {
+        var values = _sql.ValuesOf(record, _table);
+        return _sql.Fingerprint(record.IsDeleted, values) == change.Print
+            || (change.ChangesFlag && _sql.Fingerprint(!record.IsDeleted, values) == change.Print);
     }
 
     // Pairs an appended record with the SQL row it came from. If that was edited since, or the delete mark
@@ -569,7 +574,8 @@ public sealed class DbfBridge
     // one it removed to a lower number, and kept their order. So, going back from the end to the last record
     // that's still where it was: a record that holds what a later one held has moved, unless others went up
     // or changed places, which a PACK can't do and edits can. Contents several records had say nothing.
-    private void RefuseMoved(Dictionary<int, SyncMemory.Prints> memory, Dictionary<int, SqlRow> byRecno, string[]? prints)
+    private void RefuseMoved(Dictionary<int, SyncMemory.Prints> memory, Dictionary<int, SqlRow> byRecno, string[]? prints,
+        List<SyncMemory.Note> notes)
     {
         // Before the first sync of a migrated table, the mirror itself is what the records were.
         Dictionary<int, string> then;
@@ -594,6 +600,12 @@ public sealed class DbfBridge
                 where[was] = 0; // held by several records
         }
 
+        // Records that look as a sync that was cut off was going to leave them: the bridge may have written
+        // them. One that holds what a later record held says nothing, as long as the bridge was changing that
+        // later record too. If it wasn't, something else took the values from there.
+        var own = notes.Where(n => n.RowId is null && n.Recno <= prints.Length && IsAsNoted(_table.Read(n.Recno - 1), n))
+            .Select(n => n.Recno).ToHashSet();
+
         (int To, int From)? moved = null;
         var above = int.MaxValue; // where the last moved record seen, with a higher number, came from
         for (var recno = prints.Length; recno > 0; recno--)
@@ -602,6 +614,8 @@ public sealed class DbfBridge
             if (known && where[held!] == recno && (prints[recno - 1] == held || OnlyMarkChanged(recno, held!, print)))
                 break; // still where it was, so nothing before it was removed
             var from = where.GetValueOrDefault(prints[recno - 1]);
+            if (own.Contains(recno) && (from <= recno || from >= above || own.Contains(from)))
+                continue;
             if (!known || from == 0 || prints[from - 1] == then[from])
                 continue; // new, or a copy of a record that's still there
             if (from < recno || from >= above)

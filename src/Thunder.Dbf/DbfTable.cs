@@ -2032,7 +2032,7 @@ public sealed partial class DbfTable : IDisposable
             if ((changed is null || changed[i]) && DbfValueCodec.IsMemoField(Fields[i]))
                 pending.Add((i, PrepareMemo(Fields[i], values[i])));
         }
-        if (pending.Count > 1)
+        if (pending.Count(p => p.Memo.Data is not null) > 1) // an empty memo takes no room, even in a full file
             _memo?.EnsureRoomFor(pending.Where(p => p.Memo.Data is not null).Select(p => (p.Memo.Data!, p.Memo.BlockType)));
         foreach (var (i, memo) in pending)
         {

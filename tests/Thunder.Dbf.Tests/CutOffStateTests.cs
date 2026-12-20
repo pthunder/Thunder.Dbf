@@ -271,6 +271,23 @@ public sealed class CutOffStateTests : IDisposable
         Assert.Equal(memo, table.Read(0)["A"]);
     }
 
+    [Fact]
+    public void Empty_memos_need_no_room_in_a_full_memo_file()
+    {
+        DbfTable.Create(_path, DbfTableFormat.VisualFoxPro, [DbfFieldDefinition.Memo("A"), DbfFieldDefinition.Memo("B")]).Dispose();
+        var fpt = Path.ChangeExtension(_path, ".fpt");
+        using (var file = File.OpenWrite(fpt))
+        {
+            SparseFile.Mark(file);
+            file.SetLength(DbfMemoFile.MaxFileBytes);
+        }
+        using var table = DbfTable.Open(_path, writable: true);
+        table.Append(null, null);
+        table.Update(0, null, null);
+        Assert.Equal(1, table.RecordCount);
+        Assert.Equal(DbfMemoFile.MaxFileBytes, new FileInfo(fpt).Length);
+    }
+
     // ---- an index of the same name somewhere else ---------------------------------------------
 
     [Fact]

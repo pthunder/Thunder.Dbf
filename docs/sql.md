@@ -95,7 +95,7 @@ Writes into the DBF go through `DbfTable`, so they take the legacy app's locks, 
 
 ### When a sync is refused
 
-Each of these throws a `DbfException` and changes nothing:
+Each of these throws a `DbfException` and changes none of your data:
 
 | What the bridge found | What to do |
 |---|---|
@@ -108,6 +108,6 @@ Rebuilding the mirror loses SQL changes that hadn't been synced, so copy those o
 
 **Don't restore the mirror from a backup on its own.** Next to a newer `_thunder_sync`, its old rows look like edits made in SQL and its missing ones like deletes, and both would be copied over the DBF. Build it again from the DBF instead.
 
-**Don't pack a bridged table without rebuilding its mirror.** Rows are paired by record number, and `PACK` changes those. The bridge notices most packs, but some look just like edits: if the last records were deleted, packed away and replaced by new ones before the next sync, nothing in the file says so. Sync, pack, then rebuild the mirror. The other way round, a legacy app that moves values up from one record to the one before it, right at the end of a table, can look like a pack when it isn't; that's what `AllowMovedRecords` is for.
+**Don't pack a bridged table without rebuilding its mirror.** Rows are paired by record number, and `PACK` changes those. The bridge notices most packs, but some look just like edits: if the last records were deleted, packed away and replaced by new ones before the next sync, nothing in the file says so. A pack right after a sync that was cut off can also be missed, if its only signs are in records that sync was changing. Sync, pack, then rebuild the mirror. The other way round, a legacy app that moves values up from one record to the one before it, right at the end of a table, can look like a pack when it isn't, and so can an edit made after a cut-off sync to a record whose values that sync had copied to an earlier one; that's what `AllowMovedRecords` is for.
 
 **Choosing the policy.** `DbfWins` (the default) treats the legacy system as the system of record, which suits a migration where the old app is still in charge. Switch to `SqlWins` once the new app takes over.
