@@ -66,6 +66,62 @@ public sealed partial class MdxIndex
         return null;
     }
 
+    // ---- Jet's lock -----------------------------------------------------------------------
+
+    private DbfLocks? _fileLocks;
+    private bool _changedBesideJet;
+
+    /// <summary>
+    /// Under the Jet scheme, the lock Jet's readers and writers take in the .mdx, held around every change
+    /// to it; null under any other scheme. A Jet reader that meets a half-changed index crashes. Taken
+    /// after the table's own locks and before anything is written: one that can't be had stops the write
+    /// whole, never between a record and its keys.
+    /// </summary>
+    internal DbfLock? LockBesideJet(DbfLocks table)
+    {
+        if (table.Scheme != DbfLockScheme.Jet)
+            return null;
+        var locks = _fileLocks ??= new DbfLocks(_stream as FileStream, (_stream as FileStream)?.Name);
+        locks.Timeout = table.Timeout;
+        locks.RequireLocks = table.RequireLocks;
+        var held = locks.JetIndex();
+        _changedBesideJet = true;
+        return held;
+    }
+
+    private static readonly TimeSpan CloseLockWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// The same lock through a handle of its own, to hold while a table written under the Jet scheme
+    /// closes its files: Jet's readers crashed just after a close it didn't cover (measured against Jet
+    /// 4.0). Null when it isn't needed or can't be had: a close always goes ahead.
+    /// </summary>
+    internal IDisposable? LockBesideJetForClose()
+    {
+        if (!_changedBesideJet || _leaveOpen || !OperatingSystem.IsWindows() || _stream is not FileStream file)
+            return null;
+        FileStream? handle = null;
+        try
+        {
+            handle = new FileStream(file.Name, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+            return new CloseLock(handle, new DbfLocks(handle, file.Name).JetIndex(CloseLockWait));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            handle?.Dispose(); // opened exclusively (so no reader is there), gone, or a reader that won't let go
+            return null;
+        }
+    }
+
+    private sealed class CloseLock(FileStream handle, DbfLock held) : IDisposable
+    {
+        public void Dispose()
+        {
+            held.Dispose();
+            handle.Dispose();
+        }
+    }
+
     internal void WriteBlock(int page, byte[] block)
     {
         if (page <= 0 || block.Length != BlockSize)

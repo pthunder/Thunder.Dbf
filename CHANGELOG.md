@@ -10,6 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Access and other Jet programs no longer crash while reading a dBASE table that Thunder.Dbf is writing.** Jet locks a byte of the `.mdx` while it reads it, and crashes on an index that's half changed. Thunder.Dbf didn't take that lock, so a Jet reader could crash within seconds, even with `DbfLockScheme.Jet`, the setting for such tables. That scheme now takes it around every `.mdx` change. The table and its index weren't damaged. **If Jet programs read your tables, set `LockScheme = DbfLockScheme.Jet`** (`Lock Scheme=Jet` in a connection string): the default doesn't take this lock. A write that can't have the index within `LockTimeout` fails with `TableLocked` and changes no record; an `AppendRange` keeps the rows it had already committed.
+- **With `UseJournal`, an append after a failed `AppendRange` on the same open table is noted again.** The failed commit left the table believing its note was still there, so a crash during the next append could leave records without index keys and nothing to finish them by.
+
 ## [0.6.0] - 2026-12-20
 
 A hardening release, most of it for the two-way SQL bridge (`DbfBridge`), the rest for what a crash, a held lock or a full file leaves behind. Several of these bugs could lose or wrongly change data without an error, so anyone running the bridge against live tables should upgrade.

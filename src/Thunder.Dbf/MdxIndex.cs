@@ -69,13 +69,13 @@ public sealed partial class MdxIndex : IDisposable
         }
         catch (InvalidDataException ex)
         {
-            stream.Dispose();
+            DbfLocks.Close(stream); // on Linux, a plain close would drop this process's locks on the file
             throw new DbfException(DbfErrorCode.IndexDamaged, $"The .mdx index can't be read: {ex.Message}",
                 "Rebuild it in the legacy app (REINDEX) or restore it from a backup.", path, ex);
         }
         catch
         {
-            stream.Dispose();
+            DbfLocks.Close(stream); // on Linux, a plain close would drop this process's locks on the file
             throw;
         }
     }
@@ -182,8 +182,15 @@ public sealed partial class MdxIndex : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (!_leaveOpen)
+        if (_leaveOpen)
+            return;
+        // Closing one handle drops the process's locks on the file off Windows, so there it waits for them.
+        // On Windows it needn't, and mustn't: the lock held around a close (LockBesideJetForClose) has to
+        // outlast it.
+        if (OperatingSystem.IsWindows())
             _stream.Dispose();
+        else
+            DbfLocks.Close(_stream);
     }
 
     internal byte[] ReadBlock(int page)
