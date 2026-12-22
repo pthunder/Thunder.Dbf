@@ -833,6 +833,7 @@ public sealed partial class DbfTable : IDisposable
             _index.ForcesWrites = () => ForcesWrites;
             _index.RebuildPoint = () => CrashPoint?.Invoke("rebuilding tag");
             _index.IsExclusive = () => _exclusive;
+            _index.TableLocks = () => Locks;
         }
         catch (InvalidDataException ex)
         {
@@ -862,9 +863,17 @@ public sealed partial class DbfTable : IDisposable
             $"{operation} needs the table opened exclusively, as dBASE and FoxPro require: other programs could be holding its records or index pages.",
             "Close the legacy app, then open the table with exclusive: true (Exclusive=true in a connection string).", _path);
     }
-    // Held around everything that changes the .mdx, after the table's own locks; null unless the scheme is
-    // Jet's. It nests, so a step that takes it can run inside a write that already has it.
-    private DbfLock? LockMdx() => _index?.LockBesideJet(Locks);
+
+    // Jet's lock on the .mdx, after the table's own locks; null unless the scheme is Jet's. An ordinary write
+    // asks for it before it starts, so one that can't have it is refused whole, and lets it go again: the
+    // index takes it for each change it makes (see MdxIndex.HoldBesideJet). It nests.
+    private DbfLock? LockMdx() => _index?.LockBesideJet();
+
+    private void ThrowIfMdxHeld()
+    {
+        if (!_deferring) // a batch's rows change nothing in the .mdx until it ends
+            LockMdx()?.Dispose();
+    }
 
     internal DbfLocks Locks => _locks ??= new DbfLocks(_stream as FileStream, _path, _lockScheme, Header) { Timeout = _lockTimeout, RequireLocks = _requireLocks };
     private TimeSpan _lockTimeout = TimeSpan.FromSeconds(3);
@@ -992,30 +1001,7 @@ public sealed partial class DbfTable : IDisposable
     // here or in another Thunder.Dbf process, even when the index's counts still match the table.
     private void BeginDeferredIndexWrites()
     {
-        // Jet's .mdx lock is held for the whole batch, as the .cdx lock is: taken only at the end, it
-        // could be refused there, with the batch's records already written.
-        _batchMdxLock = LockMdx();
-        try
-        {
-            BeginDeferredIndexWritesUnderLock();
-        }
-        finally
-        {
-            if (!_deferring)
-                ReleaseBatchMdxLock();
-        }
-    }
-
-    private DbfLock? _batchMdxLock;
-
-    private void ReleaseBatchMdxLock()
-    {
-        _batchMdxLock?.Dispose();
-        _batchMdxLock = null;
-    }
-
-    private void BeginDeferredIndexWritesUnderLock()
-    {
+        ThrowIfMdxHeld();
         // As every write does first: records added since this table was opened are counted, so a note about
         // one of them is finished rather than taken for a record that was never added.
         Refresh();
@@ -1062,18 +1048,6 @@ public sealed partial class DbfTable : IDisposable
         if (!_deferring)
             return;
         _deferring = false;
-        try
-        {
-            WriteDeferredIndexWrites();
-        }
-        finally
-        {
-            ReleaseBatchMdxLock();
-        }
-    }
-
-    private void WriteDeferredIndexWrites()
-    {
         Exception? failure = null;
         var clean = true;
         // Forced to disk whatever FlushWritesToDisk says (a few flushes per batch, not one per record):
@@ -1140,7 +1114,6 @@ public sealed partial class DbfTable : IDisposable
     // changed the table since it was opened: header, index tags, blockers and the file's real size.
     private void PrepareWrite(bool appending)
     {
-        using var mdx = LockMdx(); // finishing a cut-off write's note changes the index
         Refresh();
         var watched = WatchesFolder;
         var folder = watched ? null : FolderStamp();
@@ -1194,6 +1167,8 @@ public sealed partial class DbfTable : IDisposable
         if (appending && dataEnd + Header.RecordLength + 1 > MaxTableBytes)
             throw new DbfException(DbfErrorCode.InvalidValue, "The table has reached the 2 GB size dBASE and FoxPro can handle.",
                 "Archive or pack older records before adding more.", _path);
+        _lengthBeforeRows = null;
+        ThrowIfMdxHeld(); // last: nothing has been written yet
     }
 
     // An append writes the record, then the header's count, then the keys. Cut off after the first,
@@ -1586,7 +1561,6 @@ public sealed partial class DbfTable : IDisposable
         EnsureWritable();
         using var header = Locks.Header();
         using var append = Locks.Append();
-        using var mdx = LockMdx();
         PrepareWrite(appending: true);
         var index = AppendOne(values);
         Commit();
@@ -1695,6 +1669,7 @@ public sealed partial class DbfTable : IDisposable
             _appendNoted = true;
         }
 
+        _lengthBeforeRows ??= _stream.Length;
         Seek(index, forAppend: true);
         _stream.Write(_buffer);
         CrashPoint?.Invoke("appended record");
@@ -1739,12 +1714,10 @@ public sealed partial class DbfTable : IDisposable
     // makes the rows visible), then the index entries for those rows.
     private void Commit()
     {
-        // Before the header counts the rows: refused here, none of them was added. AppendRange holds it
-        // only from here, so Jet's readers aren't kept out while a long import reads its rows.
-        DbfLock? mdx;
+        // Before the header counts the rows: refused here, none of them was added.
         try
         {
-            mdx = LockMdx();
+            ThrowIfMdxHeld();
         }
         catch
         {
@@ -1753,36 +1726,6 @@ public sealed partial class DbfTable : IDisposable
             TakeOffUncountedRows();
             throw;
         }
-        using (mdx)
-            CommitUnderMdxLock();
-    }
-
-    private bool _commitRefused; // AppendRange's last commit couldn't have the .mdx, so it isn't tried again
-
-    // The rows of a commit that was refused before the header counted them come off the file again, with the
-    // end-of-file mark they were written over put back. The caller still holds the header and append locks.
-    private void TakeOffUncountedRows()
-    {
-        try
-        {
-            _dirtyCounters.Clear();
-            ReloadHeader();
-            var dataEnd = Header.HeaderLength + (long)Header.RecordCount * Header.RecordLength;
-            if (_stream.Length <= dataEnd)
-                return;
-            _stream.SetLength(dataEnd);
-            _stream.Position = dataEnd;
-            _stream.WriteByte(EndOfFile);
-            FlushWrite(_stream);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            // The refusal is what the caller needs to see. Rows past the count are overwritten by the next append.
-        }
-    }
-
-    private void CommitUnderMdxLock()
-    {
         try
         {
             CrashPoint?.Invoke("committing");
@@ -1792,6 +1735,7 @@ public sealed partial class DbfTable : IDisposable
                 Header.WriteAutoIncrement(_stream, field);
             _dirtyCounters.Clear();
             CommitHeader();
+            _lengthBeforeRows = null;
             CrashPoint?.Invoke("header committed");
         }
         catch
@@ -1814,6 +1758,44 @@ public sealed partial class DbfTable : IDisposable
         {
             DbfJournal.Clear(_path!);
             _appendNoted = false;
+        }
+    }
+
+    private long? _lengthBeforeRows; // the file's length before the rows the header doesn't count yet
+    private bool _commitRefused; // AppendRange's last commit couldn't have the .mdx, so it isn't tried again
+
+    // The rows of a commit that was refused before the header counted them come off the file again, with the
+    // end-of-file mark they were written over put back. The caller still holds the header and append locks.
+    private void TakeOffUncountedRows()
+    {
+        try
+        {
+            _dirtyCounters.Clear();
+            ReloadHeader();
+            if (_lengthBeforeRows is { } before)
+            {
+                // Rows that were already there past the count may be another program's append in progress
+                // (see UnfinishedAppends): only what these rows added goes.
+                var dataEnd = Header.HeaderLength + (long)Header.RecordCount * Header.RecordLength;
+                var ownTail = before <= dataEnd + 1;
+                _stream.SetLength(ownTail ? dataEnd : before);
+                if (ownTail)
+                {
+                    _stream.Position = dataEnd;
+                    _stream.WriteByte(EndOfFile);
+                }
+                FlushWrite(_stream);
+                _lengthBeforeRows = null;
+            }
+            if (_appendNoted && !_indexesNeedRebuild)
+            {
+                DbfJournal.Clear(_path!); // nothing it covers was added
+                _appendNoted = false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            // The refusal is what the caller needs to see. Rows past the count are overwritten by the next append.
         }
     }
 
@@ -1840,7 +1822,6 @@ public sealed partial class DbfTable : IDisposable
         values = AllValues(values);
         using var record = Locks.Record(index + 1, "changed");
         using var header = Locks.Header();
-        using var mdx = LockMdx();
         PrepareWrite(appending: false);
         UpdateCore(index, Read(index), values);
     }
@@ -1855,7 +1836,6 @@ public sealed partial class DbfTable : IDisposable
         EnsureWritable();
         using var record = Locks.Record(index + 1, "changed");
         using var header = Locks.Header();
-        using var mdx = LockMdx();
         PrepareWrite(appending: false);
 
         var current = Read(index);
@@ -2031,7 +2011,6 @@ public sealed partial class DbfTable : IDisposable
         if (_filesClosed)
             return; // ModifyStructure closed them before swapping the new files in
         _filesClosed = true;
-        using var closing = _index?.LockBesideJetForClose();
         _folderWatcher?.Dispose();
         _memo?.Dispose();
         _index?.Dispose();
@@ -2239,7 +2218,6 @@ public sealed partial class DbfTable : IDisposable
         EnsureWritable();
         using var record = Locks.Record(index + 1, flag == DeletedFlag ? "deleted" : "recalled");
         using var header = Locks.Header();
-        using var mdx = LockMdx();
         PrepareWrite(appending: false);
         var before = Read(index); // leaves the record's bytes in _buffer
         _buffer[0] = flag;
@@ -2508,6 +2486,7 @@ public sealed partial class DbfTable : IDisposable
             return;
         }
         using var forced = ForceEveryWrite(); // the note is emptied only once what it finished is on disk
+        using var mdx = LockMdx(); // finishing it changes keys one at a time; refused here, the note stays
 
         DbfJournalEntry? entry;
         try

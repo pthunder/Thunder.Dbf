@@ -68,59 +68,73 @@ public sealed partial class MdxIndex
 
     // ---- Jet's lock -----------------------------------------------------------------------
 
+    // Jet's readers and writers lock a byte of the .mdx while they use it, and a Jet reader that meets a
+    // half-changed index crashes. Under the Jet scheme every change to the file is made with that byte
+    // held, and only the changes: Jet looks for it again about once a second, so a writer that kept it
+    // through its record writes and disk flushes would shut Jet's readers out (measured on Windows).
+
+    /// <summary>The table's own locks, whose scheme says whether Jet's lock is needed; null for an index opened on its own.</summary>
+    internal Func<DbfLocks>? TableLocks { get; set; }
+
+    /// <summary>How long a write already under way waits for Jet's lock, at least, before it goes on without it (tests lower it).</summary>
+    internal static TimeSpan LockPatience = TimeSpan.FromSeconds(10);
+
     private DbfLocks? _fileLocks;
-    private bool _changedBesideJet;
+    private bool _goneOnWithout;
 
     /// <summary>
-    /// Under the Jet scheme, the lock Jet's readers and writers take in the .mdx, held around every change
-    /// to it; null under any other scheme. A Jet reader that meets a half-changed index crashes. Taken
-    /// after the table's own locks and before anything is written: one that can't be had stops the write
-    /// whole, never between a record and its keys.
+    /// Jet's lock, or null under any other scheme. Refused with <see cref="DbfErrorCode.TableLocked"/> when
+    /// it can't be had in the table's LockTimeout: for before a write starts, while a refusal still leaves
+    /// everything as it was, and for steps that hold it throughout (a rebuild, a new tag).
     /// </summary>
-    internal DbfLock? LockBesideJet(DbfLocks table)
+    internal DbfLock? LockBesideJet()
     {
-        if (table.Scheme != DbfLockScheme.Jet)
+        if (TableLocks?.Invoke() is not { Scheme: DbfLockScheme.Jet } table)
             return null;
         var locks = _fileLocks ??= new DbfLocks(_stream as FileStream, (_stream as FileStream)?.Name);
         locks.Timeout = table.Timeout;
         locks.RequireLocks = table.RequireLocks;
         var held = locks.JetIndex();
-        _changedBesideJet = true;
+        _goneOnWithout = false;
         return held;
     }
 
-    private static readonly TimeSpan CloseLockWait = TimeSpan.FromSeconds(1);
-
     /// <summary>
-    /// The same lock through a handle of its own, to hold while a table written under the Jet scheme
-    /// closes its files: Jet's readers crashed just after a close it didn't cover (measured against Jet
-    /// 4.0). Null when it isn't needed or can't be had: a close always goes ahead.
+    /// Jet's lock for one change of a write already under way, or null when none is needed. Stopping there
+    /// would leave a record without its keys, so a program that never lets go (one that hangs) is waited
+    /// for once and then written beside, as under the other schemes. Letting go pushes the change out of
+    /// this process first.
     /// </summary>
-    internal IDisposable? LockBesideJetForClose()
+    private DbfLock? HoldBesideJet()
     {
-        if (!_changedBesideJet || _leaveOpen || !OperatingSystem.IsWindows() || _stream is not FileStream file)
-            return null;
-        FileStream? handle = null;
+        if (_batch is not null || TableLocks?.Invoke() is not { Scheme: DbfLockScheme.Jet } table)
+            return null; // a batch changes nothing in the file until it ends
+        var locks = _fileLocks ??= new DbfLocks(_stream as FileStream, (_stream as FileStream)?.Name);
+        locks.RequireLocks = table.RequireLocks;
         try
         {
-            handle = new FileStream(file.Name, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
-            return new CloseLock(handle, new DbfLocks(handle, file.Name).JetIndex(CloseLockWait));
+            var held = locks.JetIndex(_goneOnWithout ? TimeSpan.Zero : table.Timeout > LockPatience ? table.Timeout : LockPatience);
+            _goneOnWithout = false; // it's being let go again, so the next change waits for it
+            return new DbfLock(() =>
+            {
+                try
+                {
+                    _stream.Flush(); // a caller's own stream may still hold the last pages in its buffer
+                }
+                finally
+                {
+                    held.Dispose();
+                }
+            });
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (DbfException ex) when (ex.Code == DbfErrorCode.TableLocked)
         {
-            handle?.Dispose(); // opened exclusively (so no reader is there), gone, or a reader that won't let go
+            _goneOnWithout = true;
             return null;
         }
     }
 
-    private sealed class CloseLock(FileStream handle, DbfLock held) : IDisposable
-    {
-        public void Dispose()
-        {
-            held.Dispose();
-            handle.Dispose();
-        }
-    }
+    IDisposable? IMaintainedIndex.Hold() => HoldBesideJet();
 
     internal void WriteBlock(int page, byte[] block)
     {
@@ -182,10 +196,14 @@ public sealed partial class MdxIndex
         WriteRuns(batch, p => p >= firstNew && !freed.Contains(p) && !tagHeaders.Contains(p));
         if (batch.Changed.Any(p => p >= firstNew))
             DbfTable.FlushToDisk(_stream, toDisk);
-        WriteRuns(batch, p => p >= headerPages && p < firstNew && !freed.Contains(p) && !tagHeaders.Contains(p));
-        WriteRuns(batch, p => tagHeaders.Contains(p) && !freed.Contains(p));
-        WriteRuns(batch, p => p >= headerPages && freed.Contains(p));
-        WriteRuns(batch, p => p < headerPages);
+        // Only now does anything a Jet reader can reach change; _batch is null, so this takes the lock.
+        using (HoldBesideJet())
+        {
+            WriteRuns(batch, p => p >= headerPages && p < firstNew && !freed.Contains(p) && !tagHeaders.Contains(p));
+            WriteRuns(batch, p => tagHeaders.Contains(p) && !freed.Contains(p));
+            WriteRuns(batch, p => p >= headerPages && freed.Contains(p));
+            WriteRuns(batch, p => p < headerPages);
+        }
         DbfTable.FlushToDisk(_stream, toDisk);
         return true;
     }
@@ -454,7 +472,8 @@ public sealed partial class MdxIndex
     internal void Commit(bool toDisk = true)
     {
         var today = DateTime.Today;
-        WriteRaw(UpdatedOffset, [(byte)(today.Year - 1900), (byte)today.Month, (byte)today.Day]);
+        using (HoldBesideJet())
+            WriteRaw(UpdatedOffset, [(byte)(today.Year - 1900), (byte)today.Month, (byte)today.Day]);
         ForgetRebuildPlan();
         if (_batch is null)
             DbfTable.FlushToDisk(_stream, toDisk); // a batch writes and flushes when it ends

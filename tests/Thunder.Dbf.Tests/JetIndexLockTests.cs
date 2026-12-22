@@ -148,25 +148,28 @@ public sealed class JetIndexLockTests : IDisposable
     }
 
     [Fact]
-    public void A_batch_has_the_index_from_its_start_to_its_end()
+    public void A_batch_takes_the_index_only_to_write_it_at_the_end()
     {
         using var reader = new JetReader(_mdx);
         using var table = OpenWritable();
         table.DeferIndexWrites = true;
         using (table.LockTable())
         {
-            Assert.False(reader.CanLock());
-            table.Append(903, "added");
-            Assert.False(reader.CanLock());
+            var index = reader.ReadAll();
+            using (reader.Lock())
+                table.Append(903, "added"); // only the .dbf changes until the batch ends
+            Assert.True(reader.CanLock());
+            Assert.Equal(index, reader.ReadAll());
         }
         Assert.True(reader.CanLock());
 
         // A table closed with its batch still open writes it, and lets the index go too.
         var abandoned = OpenWritable();
         abandoned.DeferIndexWrites = true;
-        abandoned.LockTable();
+        var batch = abandoned.LockTable();
         abandoned.Append(904, "added");
         abandoned.Dispose();
+        batch.Dispose(); // the .dbf stays open until its last lock is let go
         Assert.True(reader.CanLock());
         AssertInStep(302);
     }
@@ -267,6 +270,93 @@ public sealed class JetIndexLockTests : IDisposable
         AssertInStep(302);
     }
 
+    [Fact]
+    public void A_refused_append_leaves_no_note_and_keeps_rows_that_were_past_the_count()
+    {
+        using (var file = new FileStream(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            // Two whole rows another program hasn't counted yet, over the end-of-file mark.
+            file.Position = file.Length - 1;
+            file.Write(System.Text.Encoding.ASCII.GetBytes($" {980,10}{"theirs",-20} {981,10}{"theirs",-20}"));
+        }
+        var length = new FileInfo(_path).Length;
+        using var reader = new JetReader(_mdx);
+        using var table = OpenWritable();
+        table.UseJournal = true;
+        DbfLock? held = null;
+        IEnumerable<object?[]> Rows()
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                held ??= reader.Lock();
+                yield return [982 + i, "ours"];
+            }
+        }
+        Assert.Equal(DbfErrorCode.TableLocked, Assert.Throws<DbfException>(() => table.AppendRange(Rows())).Code);
+        held!.Dispose();
+        Assert.Equal(length, new FileInfo(_path).Length);
+        Assert.Equal(300, table.RecordCount);
+        Assert.False(table.HasPendingJournal);
+    }
+
+    [Fact]
+    public void A_buffered_index_stream_is_written_out_before_the_index_is_let_go()
+    {
+        using var reader = new JetReader(_mdx);
+        using var table = OpenWritable();
+        using var stream = new FileStream(_mdx, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 65_536);
+        using var index = MdxIndex.Open(stream);
+        index.TableLocks = () => table.Locks;
+        // Leaves are split and emptied on the way, so the last page written differs from change to change.
+        for (var i = 0; i < 600; i++)
+        {
+            var key = MdxKeys.EncodeNumeric(1000m + i % 300, NumericKeyStyle.Jet);
+            using (((IMaintainedIndex)index).Hold())
+            {
+                if (i < 300)
+                    index["BYID"].Insert(key, 5);
+                else
+                    Assert.True(index["BYID"].Remove(key, 5));
+            }
+            var letGo = reader.ReadAll();
+            stream.Flush();
+            Assert.Equal(reader.ReadAll(), letGo);
+        }
+    }
+
+    [Fact]
+    public void After_going_on_without_the_lock_once_the_next_change_waits_for_it_again()
+    {
+        using var reader = new JetReader(_mdx);
+        using var table = OpenWritable();
+        using var file = new FileStream(_mdx, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 0);
+        using var index = MdxIndex.Open(file, leaveOpen: false);
+        index.TableLocks = () => table.Locks;
+        var patience = MdxIndex.LockPatience;
+        try
+        {
+            MdxIndex.LockPatience = TimeSpan.FromMilliseconds(250);
+            using (reader.Lock())
+                Assert.Null(((IMaintainedIndex)index).Hold());
+            MdxIndex.LockPatience = TimeSpan.FromSeconds(20);
+            ((IMaintainedIndex)index).Hold()!.Dispose();
+            var held = reader.Lock();
+            var release = new Thread(() =>
+            {
+                Thread.Sleep(100);
+                held.Dispose();
+            });
+            release.Start();
+            using (var again = ((IMaintainedIndex)index).Hold())
+                Assert.NotNull(again);
+            release.Join();
+        }
+        finally
+        {
+            MdxIndex.LockPatience = patience;
+        }
+    }
+
     // The point of it all: whoever holds the byte never sees the file change, whatever is being written.
     [Fact]
     public void The_index_never_changes_while_a_reader_has_it()
@@ -286,7 +376,8 @@ public sealed class JetIndexLockTests : IDisposable
                     {
                         var first = reader.ReadAll();
                         Thread.Sleep(1);
-                        Assert.Equal(first, reader.ReadAll());
+                        // A batch puts its new pages past the end first; nothing points at them until it has the byte.
+                        Assert.Equal(first, reader.ReadAll()[..first.Length]);
                         using var index = MdxIndex.Open(new MemoryStream(first));
                         // A write is one step to the reader: both tags have it, or neither does.
                         Assert.Equal(index["BYID"].CountKeys(), index["BYNAME"].CountKeys());
@@ -332,15 +423,66 @@ public sealed class JetIndexLockTests : IDisposable
         AssertInStep(records);
     }
 
+    // Jet looks for the byte about once a second, so a writer that kept it while its record went out and
+    // the disk caught up kept Jet's readers out for as long as it went on writing (found on Windows).
     [Fact]
-    public void A_reader_that_wont_let_go_doesnt_stop_a_close()
+    public void The_index_is_free_while_a_write_does_anything_else()
     {
         using var reader = new JetReader(_mdx);
-        var table = OpenWritable();
-        table.Append(940, "added");
-        using (reader.Lock())
-            table.Dispose();
+        using (var table = OpenWritable())
+        {
+            var points = new List<string>();
+            table.CrashPoint = point =>
+            {
+                points.Add(point);
+                Assert.True(reader.CanLock(), $"held at '{point}'");
+            };
+            table.Append(940, "added");
+            table.Update(4, 941, "changed");
+            table.Delete(5);
+            foreach (var point in new[] { "appended record", "counted", "new keys", "record" })
+                Assert.Contains(point, points);
+        }
         AssertInStep(301);
+    }
+
+    // A program that hangs with the byte held, after a write has started: stopping there would leave a
+    // record without its keys, so the write waits once and then goes on without it.
+    [Theory]
+    [InlineData("append")]
+    [InlineData("update")]
+    [InlineData("batch")]
+    public void A_reader_that_hangs_partway_doesnt_leave_a_record_without_its_keys(string kind)
+    {
+        var patience = MdxIndex.LockPatience;
+        MdxIndex.LockPatience = TimeSpan.FromMilliseconds(300);
+        try
+        {
+            using var reader = new JetReader(_mdx);
+            using (var table = OpenWritable())
+            {
+                DbfLock? held = null;
+                table.CrashPoint = point =>
+                {
+                    if (point is "counted" or "record")
+                        held ??= reader.Lock();
+                };
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                Write(table, kind);
+                Assert.True(timer.Elapsed < TimeSpan.FromSeconds(3), $"waited {timer.Elapsed}"); // once, not once a change
+                Assert.NotNull(held);
+
+                table.CrashPoint = null;
+                Assert.Equal(DbfErrorCode.TableLocked, Assert.Throws<DbfException>(() => table.Append(945, "refused")).Code); // the next write is refused before it starts
+                held.Dispose();
+                table.Append(946, "after");
+            }
+            AssertInStep(kind == "update" ? 301 : 302);
+        }
+        finally
+        {
+            MdxIndex.LockPatience = patience;
+        }
     }
 
     [Fact]

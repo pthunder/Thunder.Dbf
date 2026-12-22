@@ -182,14 +182,7 @@ public sealed partial class MdxIndex : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_leaveOpen)
-            return;
-        // Closing one handle drops the process's locks on the file off Windows, so there it waits for them.
-        // On Windows it needn't, and mustn't: the lock held around a close (LockBesideJetForClose) has to
-        // outlast it.
-        if (OperatingSystem.IsWindows())
-            _stream.Dispose();
-        else
+        if (!_leaveOpen)
             DbfLocks.Close(_stream);
     }
 
