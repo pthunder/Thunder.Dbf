@@ -9,7 +9,8 @@ namespace Thunder.Dbf.Tests;
 // The .mdx a fixed sequence of writes leaves, pinned by hash. The expected value was computed with the
 // decoded insert path that #39 replaced, so any change to how keys are placed, nodes split, separators
 // chosen or padding zeroed shows here, with and without a deferred batch. Only the two dates in the
-// file header (bytes 1-3 and 44-46, the day it was made and last changed) are blanked before hashing.
+// file header (bytes 1-3 and 44-46, the day it was made and last changed) are blanked before hashing, and
+// each tag's change counter is put back to the 1 a new tag starts with (MdxChangeCounterTests covers it).
 // Re-pinned for Jet compatibility: numeric keys count digits as Jet does (10 for every whole number),
 // and every interior key stays equal to its child's last key. Checked when re-pinned: all 2,932
 // numeric keys in Jet's form, and not one interior key in the four tags off its child's last key.
@@ -56,6 +57,11 @@ public sealed class MdxBytesTests : IDisposable
         var bytes = SharedFile.ReadAllBytes(Path.ChangeExtension(path, ".MDX"));
         bytes.AsSpan(1, 3).Clear();
         bytes.AsSpan(44, 3).Clear();
+        using (var index = MdxIndex.Open(new MemoryStream(bytes)))
+        {
+            foreach (var tag in index.Tags)
+                bytes[tag.HeaderPage * 512 + 20] = 1;
+        }
         Assert.Equal(Expected, Convert.ToHexString(SHA256.HashData(bytes)));
     }
 }

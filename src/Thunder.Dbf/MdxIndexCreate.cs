@@ -83,7 +83,7 @@ public sealed partial class MdxIndex
         // The secondary key type: 1 for date keys, which dBASE IV checks when it seeks a date tag.
         BinaryPrimitives.WriteUInt16LittleEndian(block.AsSpan(16), (ushort)(keyType == 'D' ? 1 : 0));
         BinaryPrimitives.WriteUInt16LittleEndian(block.AsSpan(18), (ushort)itemLength);
-        block[20] = 0x01; // change counter; dBASE bumps it, nothing reads it
+        block[MdxTag.ChangeCounterOffset] = 0x01; // moves on with every key added or removed; Jet's readers watch it
         block[23] = unique ? KeyFormatUnique : (byte)0;
         expressionBytes.CopyTo(block.AsSpan(24));
         if (forBytes is not null)

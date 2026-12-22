@@ -864,16 +864,9 @@ public sealed partial class DbfTable : IDisposable
             "Close the legacy app, then open the table with exclusive: true (Exclusive=true in a connection string).", _path);
     }
 
-    // Jet's lock on the .mdx, after the table's own locks; null unless the scheme is Jet's. An ordinary write
-    // asks for it before it starts, so one that can't have it is refused whole, and lets it go again: the
-    // index takes it for each change it makes (see MdxIndex.HoldBesideJet). It nests.
+    // Jet's lock on the .mdx, after the table's own locks; null unless the scheme is Jet's. Only for steps that
+    // rewrite the index: an ordinary write doesn't need it (see MdxIndex.LockBesideJet).
     private DbfLock? LockMdx() => _index?.LockBesideJet();
-
-    private void ThrowIfMdxHeld()
-    {
-        if (!_deferring) // a batch's rows change nothing in the .mdx until it ends
-            LockMdx()?.Dispose();
-    }
 
     internal DbfLocks Locks => _locks ??= new DbfLocks(_stream as FileStream, _path, _lockScheme, Header) { Timeout = _lockTimeout, RequireLocks = _requireLocks };
     private TimeSpan _lockTimeout = TimeSpan.FromSeconds(3);
@@ -983,7 +976,10 @@ public sealed partial class DbfTable : IDisposable
     /// lock is disposed, rather than after every record. Much faster when many records go in at once.
     /// Meanwhile the FoxPro index lock is held too, so Visual FoxPro users wait, readers included;
     /// dBASE readers take no index lock: during the batch they see its records but the index as it was
-    /// before it, and while it's being written at the end, a part-written index. The batch is
+    /// before it, and while it's being written at the end, a part-written index. That can crash Access and
+    /// other Jet programs: if they read the table, set <see cref="LockScheme"/> to
+    /// <see cref="DbfLockScheme.Jet"/>, and the batch is written under Jet's own lock on the .mdx
+    /// (<see cref="LockTable"/> then fails with TableLocked if it can't have it). The batch is
     /// forced to disk when it ends, whatever <see cref="FlushWritesToDisk"/> says. With
     /// <see cref="FlushWritesToDisk"/> off, that final flush costs more than it saves on a few hundred
     /// records (use <see cref="AppendRange"/>); with it on, the batch is the quicker way to save a
@@ -1001,7 +997,7 @@ public sealed partial class DbfTable : IDisposable
     // here or in another Thunder.Dbf process, even when the index's counts still match the table.
     private void BeginDeferredIndexWrites()
     {
-        ThrowIfMdxHeld();
+        LockMdx()?.Dispose(); // held by a program that has hung, it's better refused now than found at the end
         // As every write does first: records added since this table was opened are counted, so a note about
         // one of them is finished rather than taken for a record that was never added.
         Refresh();
@@ -1167,8 +1163,6 @@ public sealed partial class DbfTable : IDisposable
         if (appending && dataEnd + Header.RecordLength + 1 > MaxTableBytes)
             throw new DbfException(DbfErrorCode.InvalidValue, "The table has reached the 2 GB size dBASE and FoxPro can handle.",
                 "Archive or pack older records before adding more.", _path);
-        _lengthBeforeRows = null;
-        ThrowIfMdxHeld(); // last: nothing has been written yet
     }
 
     // An append writes the record, then the header's count, then the keys. Cut off after the first,
@@ -1610,9 +1604,9 @@ public sealed partial class DbfTable : IDisposable
         using var header = Locks.Header();
         using var append = Locks.Append();
         PrepareWrite(appending: true);
+        _index?.BeginKeyChanges();
 
         var added = 0;
-        _commitRefused = false;
         try
         {
             foreach (var values in rows)
@@ -1632,8 +1626,8 @@ public sealed partial class DbfTable : IDisposable
             // counted: AppendOne counts a row only once everything about it has been written.
             try
             {
-                if (!_commitRefused) // those rows are off again, and trying again would only wait twice
-                    Commit();
+                Commit();
+                _index?.EndKeyChanges(ForcesWrites);
             }
             catch (Exception commitFailure) when (commitFailure is IOException or UnauthorizedAccessException)
             {
@@ -1644,6 +1638,7 @@ public sealed partial class DbfTable : IDisposable
 
         if (added % commitEvery != 0)
             Commit();
+        _index?.EndKeyChanges(ForcesWrites);
         return added;
     }
 
@@ -1669,7 +1664,6 @@ public sealed partial class DbfTable : IDisposable
             _appendNoted = true;
         }
 
-        _lengthBeforeRows ??= _stream.Length;
         Seek(index, forAppend: true);
         _stream.Write(_buffer);
         CrashPoint?.Invoke("appended record");
@@ -1714,18 +1708,6 @@ public sealed partial class DbfTable : IDisposable
     // makes the rows visible), then the index entries for those rows.
     private void Commit()
     {
-        // Before the header counts the rows: refused here, none of them was added.
-        try
-        {
-            ThrowIfMdxHeld();
-        }
-        catch
-        {
-            _commitRefused = true;
-            DropUncommittedKeys();
-            TakeOffUncountedRows();
-            throw;
-        }
         try
         {
             CrashPoint?.Invoke("committing");
@@ -1735,7 +1717,6 @@ public sealed partial class DbfTable : IDisposable
                 Header.WriteAutoIncrement(_stream, field);
             _dirtyCounters.Clear();
             CommitHeader();
-            _lengthBeforeRows = null;
             CrashPoint?.Invoke("header committed");
         }
         catch
@@ -1758,44 +1739,6 @@ public sealed partial class DbfTable : IDisposable
         {
             DbfJournal.Clear(_path!);
             _appendNoted = false;
-        }
-    }
-
-    private long? _lengthBeforeRows; // the file's length before the rows the header doesn't count yet
-    private bool _commitRefused; // AppendRange's last commit couldn't have the .mdx, so it isn't tried again
-
-    // The rows of a commit that was refused before the header counted them come off the file again, with the
-    // end-of-file mark they were written over put back. The caller still holds the header and append locks.
-    private void TakeOffUncountedRows()
-    {
-        try
-        {
-            _dirtyCounters.Clear();
-            ReloadHeader();
-            if (_lengthBeforeRows is { } before)
-            {
-                // Rows that were already there past the count may be another program's append in progress
-                // (see UnfinishedAppends): only what these rows added goes.
-                var dataEnd = Header.HeaderLength + (long)Header.RecordCount * Header.RecordLength;
-                var ownTail = before <= dataEnd + 1;
-                _stream.SetLength(ownTail ? dataEnd : before);
-                if (ownTail)
-                {
-                    _stream.Position = dataEnd;
-                    _stream.WriteByte(EndOfFile);
-                }
-                FlushWrite(_stream);
-                _lengthBeforeRows = null;
-            }
-            if (_appendNoted && !_indexesNeedRebuild)
-            {
-                DbfJournal.Clear(_path!); // nothing it covers was added
-                _appendNoted = false;
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            // The refusal is what the caller needs to see. Rows past the count are overwritten by the next append.
         }
     }
 
@@ -2486,7 +2429,6 @@ public sealed partial class DbfTable : IDisposable
             return;
         }
         using var forced = ForceEveryWrite(); // the note is emptied only once what it finished is on disk
-        using var mdx = LockMdx(); // finishing it changes keys one at a time; refused here, the note stays
 
         DbfJournalEntry? entry;
         try
@@ -2594,6 +2536,7 @@ public sealed partial class DbfTable : IDisposable
         var done = new List<Action>();
         try
         {
+            _index?.BeginKeyChanges();
             for (var number = entry.RecordNumber; number <= RecordCount; number++)
             {
                 var record = Read(number - 1);
@@ -2606,6 +2549,7 @@ public sealed partial class DbfTable : IDisposable
                         InsertKey(tag, key, number, done);
                 }
             }
+            _index?.EndKeyChanges(ForcesWrites);
             CommitIndexes();
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException)

@@ -67,11 +67,14 @@ A process killed between any two leaves a tree that finds every tag still counte
 | 12 | 2 | key length (C: expression width, N: 12, D: 8) |
 | 14 | 2 | max keys per node = (block size − 12) / item length |
 | 18 | 2 | item length = key length + 4, rounded up to a multiple of 4 |
+| 20 | 1 | change counter, see below |
 | 23 | 1 | unique flag (nonzero; Siemens writes 0x40) |
 | 24 | ≤221 | key expression, ASCII, NUL terminated |
 | 245 | 1 | 1 when there's a FOR expression |
 | 246 | 1 | 1 when the tag has keys |
 | 762 | ≤220 | FOR expression, NUL terminated |
+
+**The change counter** goes up by 1 for each key added to or removed from the tag, and wraps at 256 (measured with Jet 4.0: an `UPDATE` of an indexed field moves it by 2, and 3,000 inserts leave 184, which is 3,000 mod 256). Jet's readers appear to keep the index pages they've read until it moves; beside a writer that left it alone, they crashed. Thunder.Dbf moves it after the pages it speaks for are written, and before it wipes any page the change emptied. Where the count would come back to the same value (a multiple of 256 changes to one tag in one `AppendRange` or deferred batch, a rebuild or a pack), it moves it once more.
 
 ## Nodes
 

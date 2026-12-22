@@ -6,7 +6,7 @@
 //   scheme          header/append     record n                       whole file
 //   dBASE           4,026,531,838     4,026,531,838 - n              3,026,531,838 for 1e9, + 4,026,531,838-839
 //   Jet (Access)    4,026,531,839     (append byte; header byte reads to Jet as an exclusive open)
-//                   and, in the .mdx, 4,026,531,838 around every change to it
+//                   and, in the .mdx, 4,026,531,838 while a batch of changes is written to it
 //   Clipper         1,000,000,000     1,000,000,000 + n              1,000,000,001 for 1e9
 //   VFP (no .cdx)   0x40000000        0x40000000 + record's offset   0x40000001 for 0x3FFFFFFD
 //   VFP (.cdx)      0x7FFFFFFE        0x7FFFFFFE - n                 0x77FFFFFF for 0x07FFFFFF
@@ -42,9 +42,9 @@ public enum DbfLockScheme
     /// Microsoft's Jet and ACE (Access, and ADO or ODBC with the dBASE driver): dBASE's positions, but header
     /// changes under the append byte. Jet reads a held header byte as "opened exclusively" and fails at once,
     /// so choose this when Access or Jet programs read the tables while Thunder.Dbf writes. It also takes the
-    /// lock Jet takes in the .mdx around every change to that file: without it, Jet's readers crash on a
-    /// half-changed index. Jet itself mustn't write while any other program writes: that tears the .mdx.
-    /// Never picked by Auto.
+    /// lock Jet takes in the .mdx while it writes a batch of deferred changes there or rewrites it: Jet's
+    /// readers crash on a half-written index. Jet itself mustn't write while any other program writes: that
+    /// tears the .mdx. Never picked by Auto.
     /// </summary>
     Jet,
 }

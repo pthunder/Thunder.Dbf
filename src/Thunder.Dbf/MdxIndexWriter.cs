@@ -68,73 +68,53 @@ public sealed partial class MdxIndex
 
     // ---- Jet's lock -----------------------------------------------------------------------
 
-    // Jet's readers and writers lock a byte of the .mdx while they use it, and a Jet reader that meets a
-    // half-changed index crashes. Under the Jet scheme every change to the file is made with that byte
-    // held, and only the changes: Jet looks for it again about once a second, so a writer that kept it
-    // through its record writes and disk flushes would shut Jet's readers out (measured on Windows).
+    // Jet's readers and writers lock a byte of the .mdx while they use it. A key added or removed goes out in
+    // an order that never leaves another key out of the tree, and the tag's change counter then tells Jet to drop the pages it
+    // remembers (see MdxTag.ChangeCounterOffset), so an ordinary write needs no lock; taking one for each kept Jet's
+    // readers out, as Jet looks for the byte again only about once a second (measured on Windows). A batch
+    // writes many pages, and the tree isn't whole until the last, so under the Jet scheme it's written
+    // with the byte held, as are the steps that rewrite the file (a rebuild, PACK, a tag added or dropped).
 
     /// <summary>The table's own locks, whose scheme says whether Jet's lock is needed; null for an index opened on its own.</summary>
     internal Func<DbfLocks>? TableLocks { get; set; }
 
-    /// <summary>How long a write already under way waits for Jet's lock, at least, before it goes on without it (tests lower it).</summary>
+    /// <summary>How long a batch being written waits for Jet's lock, at least, before it goes on without it (tests lower it).</summary>
     internal static TimeSpan LockPatience = TimeSpan.FromSeconds(10);
 
     private DbfLocks? _fileLocks;
-    private bool _goneOnWithout;
 
     /// <summary>
     /// Jet's lock, or null under any other scheme. Refused with <see cref="DbfErrorCode.TableLocked"/> when
-    /// it can't be had in the table's LockTimeout: for before a write starts, while a refusal still leaves
+    /// it can't be had in the table's LockTimeout: for before a batch starts, while a refusal still leaves
     /// everything as it was, and for steps that hold it throughout (a rebuild, a new tag).
     /// </summary>
-    internal DbfLock? LockBesideJet()
+    internal DbfLock? LockBesideJet() => TakeJetLock(patient: false);
+
+    /// <summary>
+    /// Jet's lock for writing a batch out, or null when none is needed. Stopping there would leave records
+    /// without their keys, so a program that never lets go (one that hangs) is waited for and then written
+    /// beside, as under the other schemes.
+    /// </summary>
+    private DbfLock? HoldBesideJet()
+    {
+        try
+        {
+            return TakeJetLock(patient: true);
+        }
+        catch (DbfException ex) when (ex.Code == DbfErrorCode.TableLocked)
+        {
+            return null;
+        }
+    }
+
+    private DbfLock? TakeJetLock(bool patient)
     {
         if (TableLocks?.Invoke() is not { Scheme: DbfLockScheme.Jet } table)
             return null;
         var locks = _fileLocks ??= new DbfLocks(_stream as FileStream, (_stream as FileStream)?.Name);
-        locks.Timeout = table.Timeout;
         locks.RequireLocks = table.RequireLocks;
-        var held = locks.JetIndex();
-        _goneOnWithout = false;
-        return held;
+        return locks.JetIndex(patient && table.Timeout < LockPatience ? LockPatience : table.Timeout);
     }
-
-    /// <summary>
-    /// Jet's lock for one change of a write already under way, or null when none is needed. Stopping there
-    /// would leave a record without its keys, so a program that never lets go (one that hangs) is waited
-    /// for once and then written beside, as under the other schemes. Letting go pushes the change out of
-    /// this process first.
-    /// </summary>
-    private DbfLock? HoldBesideJet()
-    {
-        if (_batch is not null || TableLocks?.Invoke() is not { Scheme: DbfLockScheme.Jet } table)
-            return null; // a batch changes nothing in the file until it ends
-        var locks = _fileLocks ??= new DbfLocks(_stream as FileStream, (_stream as FileStream)?.Name);
-        locks.RequireLocks = table.RequireLocks;
-        try
-        {
-            var held = locks.JetIndex(_goneOnWithout ? TimeSpan.Zero : table.Timeout > LockPatience ? table.Timeout : LockPatience);
-            _goneOnWithout = false; // it's being let go again, so the next change waits for it
-            return new DbfLock(() =>
-            {
-                try
-                {
-                    _stream.Flush(); // a caller's own stream may still hold the last pages in its buffer
-                }
-                finally
-                {
-                    held.Dispose();
-                }
-            });
-        }
-        catch (DbfException ex) when (ex.Code == DbfErrorCode.TableLocked)
-        {
-            _goneOnWithout = true;
-            return null;
-        }
-    }
-
-    IDisposable? IMaintainedIndex.Hold() => HoldBesideJet();
 
     internal void WriteBlock(int page, byte[] block)
     {
@@ -174,6 +154,7 @@ public sealed partial class MdxIndex
         DbfTable.DiscardReadBuffer(_stream);
         ReloadTags();
         _batch = new Batch(_stream.Length);
+        _keyChanges = [];
         return true;
     }
 
@@ -181,6 +162,7 @@ public sealed partial class MdxIndex
     {
         if (_batch is not { } batch)
             return true;
+        MoveWrappedCounters(); // still in the batch: it goes out with the tag headers
         _batch = null; // a write that throws below ends the batch too: the table keeps its note on the exception
 
         // New blocks first (nothing on disk points at them yet), then, once they're out, the tree blocks
@@ -196,13 +178,15 @@ public sealed partial class MdxIndex
         WriteRuns(batch, p => p >= firstNew && !freed.Contains(p) && !tagHeaders.Contains(p));
         if (batch.Changed.Any(p => p >= firstNew))
             DbfTable.FlushToDisk(_stream, toDisk);
-        // Only now does anything a Jet reader can reach change; _batch is null, so this takes the lock.
-        using (HoldBesideJet())
+        // Only now does anything a Jet reader can reach change. A batch that changed no key (deletes, or
+        // nothing) has only the file header's date to write, and doesn't wait for that.
+        using (batch.Changed.Any(p => p >= headerPages) ? HoldBesideJet() : null)
         {
             WriteRuns(batch, p => p >= headerPages && p < firstNew && !freed.Contains(p) && !tagHeaders.Contains(p));
             WriteRuns(batch, p => tagHeaders.Contains(p) && !freed.Contains(p));
             WriteRuns(batch, p => p >= headerPages && freed.Contains(p));
             WriteRuns(batch, p => p < headerPages);
+            _stream.Flush(); // out of this process before the lock goes: a caller's own stream may buffer
         }
         DbfTable.FlushToDisk(_stream, toDisk);
         return true;
@@ -242,6 +226,59 @@ public sealed partial class MdxIndex
     {
         if (_batch is null && ForcesWrites?.Invoke() == true)
             DbfTable.FlushToDisk(_stream, toDisk: true);
+    }
+
+    /// <summary>
+    /// Counts one key added to or removed from the tag at <paramref name="headerPage"/>, after marking the tag
+    /// as having keys if <paramref name="hasKeys"/>. The rest of the header block isn't written.
+    /// </summary>
+    internal void CountKeyChange(int headerPage, bool hasKeys)
+    {
+        Span<byte> bytes = stackalloc byte[MdxTag.HasKeysOffset - MdxTag.ChangeCounterOffset + 1];
+        ReadAt(headerPage, MdxTag.ChangeCounterOffset, bytes);
+        if (hasKeys && bytes[^1] != 1)
+            WriteRaw((long)headerPage * PageSize + MdxTag.HasKeysOffset, [1]);
+        WriteCounter(headerPage, (byte)(bytes[0] + 1));
+        if (_keyChanges is { } changes)
+            changes[headerPage] = changes.GetValueOrDefault(headerPage) + 1;
+    }
+
+    /// <summary>Moves a tag's change counter on by one, which wraps at 256.</summary>
+    internal void BumpCounter(int headerPage)
+    {
+        Span<byte> counter = stackalloc byte[1];
+        ReadAt(headerPage, MdxTag.ChangeCounterOffset, counter);
+        WriteCounter(headerPage, (byte)(counter[0] + 1));
+    }
+
+    private void WriteCounter(int headerPage, byte value) =>
+        WriteRaw((long)headerPage * PageSize + MdxTag.ChangeCounterOffset, [value]);
+
+    // Keys added or removed by a call that makes many changes, by tag header page. The counter is one byte: a
+    // multiple of 256 changes would leave it as it was, and a Jet reader that looked before and after the call
+    // would go on using the pages it remembers. One more moves it.
+    private Dictionary<int, int>? _keyChanges;
+
+    /// <summary>Starts counting one call's key changes, until <see cref="EndKeyChanges"/>.</summary>
+    internal void BeginKeyChanges()
+    {
+        if (_batch is null) // a batch counts all its changes together
+            _keyChanges = [];
+    }
+
+    /// <summary>Ends <see cref="BeginKeyChanges"/>, moving the counter of a tag that would otherwise be back where it was.</summary>
+    internal void EndKeyChanges(bool toDisk)
+    {
+        if (_batch is null && MoveWrappedCounters())
+            DbfTable.FlushToDisk(_stream, toDisk);
+    }
+
+    private bool MoveWrappedCounters()
+    {
+        var wrapped = _keyChanges?.Where(c => c.Value % 256 == 0).Select(c => c.Key).ToList() ?? [];
+        _keyChanges = null;
+        wrapped.ForEach(BumpCounter);
+        return wrapped.Count > 0;
     }
 
     /// <summary>The file's length, counting what a batch has added but not yet written.</summary>
@@ -472,8 +509,7 @@ public sealed partial class MdxIndex
     internal void Commit(bool toDisk = true)
     {
         var today = DateTime.Today;
-        using (HoldBesideJet())
-            WriteRaw(UpdatedOffset, [(byte)(today.Year - 1900), (byte)today.Month, (byte)today.Day]);
+        WriteRaw(UpdatedOffset, [(byte)(today.Year - 1900), (byte)today.Month, (byte)today.Day]);
         ForgetRebuildPlan();
         if (_batch is null)
             DbfTable.FlushToDisk(_stream, toDisk); // a batch writes and flushes when it ends
@@ -611,7 +647,7 @@ public sealed partial class MdxTag
             InsertInPlace(page, block, slot, key, recordNumber);
         else
             InsertSplitting(page, block, slot, key, recordNumber);
-        MarkHasKeys();
+        _index.CountKeyChange(_headerPage, hasKeys: true); // last: see ChangeCounterOffset
     }
 
     // A full leaf splits in half, the left half keeping its page and the right going to a new one; the
@@ -805,6 +841,9 @@ public sealed partial class MdxTag
         // Remove the item from its leaf; if that empties a node (other than the root), drop the node
         // and its pointer from the parent, and carry on upward while parents empty out too. When the
         // node that's left has a new last key, the keys above it that named the old one follow it.
+        // Emptied nodes are wiped last, once nothing in the tree points at them and the change is counted:
+        // another program may be reading the index meanwhile.
+        var emptied = new List<int>();
         for (var level = path.Count - 1; level >= 0; level--)
         {
             var (page, slot) = path[level];
@@ -836,11 +875,14 @@ public sealed partial class MdxTag
                 if (newLast is not null)
                     LowerKeysAbove(path, level, newLast);
                 if (level == 0)
-                    CollapseRoot();
-                return true;
+                    CollapseRoot(emptied);
+                break;
             }
-            _index.FreePage(page);
+            emptied.Add(page);
         }
+        _index.CountKeyChange(_headerPage, hasKeys: false);
+        foreach (var page in emptied)
+            _index.FreePage(page);
         return true;
     }
 
@@ -916,7 +958,7 @@ public sealed partial class MdxTag
     }
 
     // An interior root left with a single child hands the root role to that child.
-    private void CollapseRoot()
+    private void CollapseRoot(List<int> emptied)
     {
         while (true)
         {
@@ -925,7 +967,7 @@ public sealed partial class MdxTag
             if (isLeaf || items.Count > 0)
                 return;
             SetRoot(lastPointer);
-            _index.FreePage(root);
+            emptied.Add(root);
         }
     }
 
@@ -949,6 +991,7 @@ public sealed partial class MdxTag
     /// </summary>
     internal void Refill(IReadOnlyList<(byte[] Key, int Record)> keys)
     {
+        var counted = ChangeCounter();
         // A rebuilt date tag keys every blank as Jet does, whichever form it held: a 0 blank an earlier
         // version wrote into a Jet table is one Jet's IS NULL doesn't count, and a rebuild is the repair.
         var jetBlanks = KeyType == 'D';
@@ -990,6 +1033,8 @@ public sealed partial class MdxTag
             _index.ForgetRebuildPlan();
             throw;
         }
+        if (ChangeCounter() == counted)
+            _index.BumpCounter(_headerPage); // no keys, or a multiple of 256: the counter has to move all the same
         foreach (var page in _index.TakeBackPages())
             _index.FreePage(page);
     }
@@ -1165,17 +1210,21 @@ public sealed partial class MdxTag
         _index.WriteBlock(_headerPage, header);
     }
 
-    private void MarkHasKeys()
+    /// <summary>
+    /// The tag's change counter: one byte that Jet moves on by one for each key it adds or removes, wrapping at
+    /// 256 (measured on Windows). Jet's readers keep the index pages they've read, and one that went on using
+    /// them after another program changed the tree crashed. It's written after the pages it speaks for: moved
+    /// first, it would let a reader keep a page read halfway through as if it were current.
+    /// </summary>
+    internal const int ChangeCounterOffset = 20;
+
+    internal const int HasKeysOffset = 246;
+
+    private byte ChangeCounter()
     {
-        Span<byte> flag = stackalloc byte[1];
-        _index.ReadAt(_headerPage, 246, flag);
-        if (flag[0] == 1)
-            return;
-        var header = _index.ReadBlock(_headerPage);
-        if (header[246] == 1)
-            return;
-        header[246] = 1;
-        _index.WriteBlock(_headerPage, header);
+        Span<byte> counter = stackalloc byte[1];
+        _index.ReadAt(_headerPage, ChangeCounterOffset, counter);
+        return counter[0];
     }
 
     private void GuardDepth(int depth)
