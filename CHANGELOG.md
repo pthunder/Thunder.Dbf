@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-24
+
+For anyone whose dBASE tables are read by Access or another Jet program while Thunder.Dbf writes them. Nothing in the public API changed.
+
 ### Fixed
 
 - **Access and other Jet programs rarely crash now while reading a dBASE table that Thunder.Dbf is writing.** Each `.mdx` tag has a change counter that Jet moves on with every key it adds or removes, and its readers go on using the index pages they remember until it moves. Thunder.Dbf never moved it, so a Jet reader could follow an old page into a changed index and crash within seconds. Every key change now moves it, under every lock scheme. Under `DbfLockScheme.Jet` it also takes Jet's own lock on the `.mdx` for the changes that can crash a reader partway: an index page splitting (when writes are forced to disk, as they are by default), a batch of deferred index writes (`DeferIndexWrites`) and the steps that rewrite the index. In tests beside writers that never pause, that has made the crashes rare, not impossible. The table and its index weren't damaged. **If Jet programs read your tables, set `LockScheme = DbfLockScheme.Jet`** (`Lock Scheme=Jet` in a connection string), as before: the default doesn't take this lock. A batch that can't have it within `LockTimeout` when it starts fails with `TableLocked` and changes nothing; a write already under way waits 10 seconds (or `LockTimeout`, if longer), then finishes without it rather than leave records without their index entries.
