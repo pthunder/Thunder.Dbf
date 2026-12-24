@@ -61,6 +61,7 @@ public sealed partial class DbfTable
         var filter = forExpression is null ? null : ParseIndexExpression(forExpression, "FOR filter");
 
         using var tableLock = Locks.Table();
+        using var mdx = LockMdx();
         Refresh();
         ThrowIfPackUnfinished();
         ThrowIfRestructureUnfinished();
@@ -308,6 +309,7 @@ public sealed partial class DbfTable
         ArgumentNullException.ThrowIfNull(name);
         RequireExclusive("DELETE TAG");
         using var tableLock = Locks.Table();
+        using var mdx = LockMdx();
         PrepareWrite(appending: false); // an unfinished pack or journal note comes first
 
         bool Named(IDbfIndexTag tag) => tag.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -445,6 +447,7 @@ public sealed partial class DbfTable
         RequireExclusive("PACK");
 
         using var tableLock = Locks.Table();
+        using var mdx = LockMdx();
         PrepareWrite(appending: false); // also refuses while an earlier pack is unfinished
 
         // Every surviving record's keys, under its new number, before anything changes: an expression

@@ -833,11 +833,12 @@ public sealed partial class DbfTable : IDisposable
             _index.ForcesWrites = () => ForcesWrites;
             _index.RebuildPoint = () => CrashPoint?.Invoke("rebuilding tag");
             _index.IsExclusive = () => _exclusive;
+            _index.TableLocks = () => Locks;
         }
         catch (InvalidDataException ex)
         {
             if (!leaveOpen)
-                indexStream.Dispose();
+                DbfLocks.Close(indexStream);
             throw new DbfException(DbfErrorCode.IndexDamaged, $"The production .mdx index can't be read: {ex.Message}",
                 "Rebuild it in the legacy app (REINDEX) or restore it from a backup before writing to this table.", _path, ex);
         }
@@ -862,6 +863,11 @@ public sealed partial class DbfTable : IDisposable
             $"{operation} needs the table opened exclusively, as dBASE and FoxPro require: other programs could be holding its records or index pages.",
             "Close the legacy app, then open the table with exclusive: true (Exclusive=true in a connection string).", _path);
     }
+
+    // Jet's lock on the .mdx, after the table's own locks; null unless the scheme is Jet's. Only for steps that
+    // rewrite the index: other writes take it as they need it (see MdxIndex.HoldBesideJet).
+    private DbfLock? LockMdx() => _index?.LockBesideJet();
+
     internal DbfLocks Locks => _locks ??= new DbfLocks(_stream as FileStream, _path, _lockScheme, Header) { Timeout = _lockTimeout, RequireLocks = _requireLocks };
     private TimeSpan _lockTimeout = TimeSpan.FromSeconds(3);
     private bool _requireLocks;
@@ -970,7 +976,10 @@ public sealed partial class DbfTable : IDisposable
     /// lock is disposed, rather than after every record. Much faster when many records go in at once.
     /// Meanwhile the FoxPro index lock is held too, so Visual FoxPro users wait, readers included;
     /// dBASE readers take no index lock: during the batch they see its records but the index as it was
-    /// before it, and while it's being written at the end, a part-written index. The batch is
+    /// before it, and while it's being written at the end, a part-written index. That can crash Access and
+    /// other Jet programs: if they read the table, set <see cref="LockScheme"/> to
+    /// <see cref="DbfLockScheme.Jet"/>, and the batch is written under Jet's own lock on the .mdx
+    /// (<see cref="LockTable"/> then fails with TableLocked if it can't have it). The batch is
     /// forced to disk when it ends, whatever <see cref="FlushWritesToDisk"/> says. With
     /// <see cref="FlushWritesToDisk"/> off, that final flush costs more than it saves on a few hundred
     /// records (use <see cref="AppendRange"/>); with it on, the batch is the quicker way to save a
@@ -988,6 +997,7 @@ public sealed partial class DbfTable : IDisposable
     // here or in another Thunder.Dbf process, even when the index's counts still match the table.
     private void BeginDeferredIndexWrites()
     {
+        LockMdx()?.Dispose(); // held by a program that has hung, it's better refused now than found at the end
         // As every write does first: records added since this table was opened are counted, so a note about
         // one of them is finished rather than taken for a record that was never added.
         Refresh();
@@ -1100,6 +1110,7 @@ public sealed partial class DbfTable : IDisposable
     // changed the table since it was opened: header, index tags, blockers and the file's real size.
     private void PrepareWrite(bool appending)
     {
+        _index?.BeginWrite();
         Refresh();
         var watched = WatchesFolder;
         var folder = watched ? null : FolderStamp();
@@ -1594,6 +1605,7 @@ public sealed partial class DbfTable : IDisposable
         using var header = Locks.Header();
         using var append = Locks.Append();
         PrepareWrite(appending: true);
+        using var watched = _index?.BeginKeyChanges();
 
         var added = 0;
         try
@@ -1616,6 +1628,7 @@ public sealed partial class DbfTable : IDisposable
             try
             {
                 Commit();
+                _index?.EndKeyChanges(ForcesWrites);
             }
             catch (Exception commitFailure) when (commitFailure is IOException or UnauthorizedAccessException)
             {
@@ -1626,6 +1639,7 @@ public sealed partial class DbfTable : IDisposable
 
         if (added % commitEvery != 0)
             Commit();
+        _index?.EndKeyChanges(ForcesWrites);
         return added;
     }
 
@@ -1717,6 +1731,7 @@ public sealed partial class DbfTable : IDisposable
         _pendingIndexChanges.Clear();
         foreach (var (changes, recordNumber) in pending)
             ApplyIndexChanges(changes, recordNumber);
+        _index?.CommitKeyChanges();
         CommitIndexes();
         // An earlier commit of this batch that failed after its rows were counted dropped their keys
         // (DropUncommittedKeys): the note is what tells the next writer, here or in another process,
@@ -2409,6 +2424,7 @@ public sealed partial class DbfTable : IDisposable
     {
         if (_path is null || !_stream.CanWrite || _deferring)
             return; // during a batch the note is this table's own
+        _appendNoted = false; // a commit that failed left its note: it's finished, cleared or refused here
         if (!lookForNote || !DbfJournal.IsPending(_path))
         {
             RecheckAfterReplay();
@@ -2522,6 +2538,7 @@ public sealed partial class DbfTable : IDisposable
         var done = new List<Action>();
         try
         {
+            using var watched = _index?.BeginKeyChanges();
             for (var number = entry.RecordNumber; number <= RecordCount; number++)
             {
                 var record = Read(number - 1);
@@ -2534,6 +2551,7 @@ public sealed partial class DbfTable : IDisposable
                         InsertKey(tag, key, number, done);
                 }
             }
+            _index?.EndKeyChanges(ForcesWrites);
             CommitIndexes();
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException)
@@ -2785,6 +2803,7 @@ public sealed partial class DbfTable : IDisposable
 
         RequireExclusive("Rebuilding the indexes");
         using var tableLock = Locks.Table();
+        using var mdx = LockMdx();
         // An index refused only for what a rebuild replaces (keys out of order or out of step, a torn
         // tree) is told a rebuild is coming, as MaintainIndex(path, rebuild: true) tells it. A journal
         // note discarded since it was attached gave up on that, and the rebuild would stop on it.

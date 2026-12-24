@@ -6,6 +6,7 @@
 //   scheme          header/append     record n                       whole file
 //   dBASE           4,026,531,838     4,026,531,838 - n              3,026,531,838 for 1e9, + 4,026,531,838-839
 //   Jet (Access)    4,026,531,839     (append byte; header byte reads to Jet as an exclusive open)
+//                   and, in the .mdx, 4,026,531,838 while a node splits or a batch is written
 //   Clipper         1,000,000,000     1,000,000,000 + n              1,000,000,001 for 1e9
 //   VFP (no .cdx)   0x40000000        0x40000000 + record's offset   0x40000001 for 0x3FFFFFFD
 //   VFP (.cdx)      0x7FFFFFFE        0x7FFFFFFE - n                 0x77FFFFFF for 0x07FFFFFF
@@ -40,8 +41,10 @@ public enum DbfLockScheme
     /// <summary>
     /// Microsoft's Jet and ACE (Access, and ADO or ODBC with the dBASE driver): dBASE's positions, but header
     /// changes under the append byte. Jet reads a held header byte as "opened exclusively" and fails at once,
-    /// so choose this when Access or Jet programs read the tables while Thunder.Dbf writes. Jet itself mustn't
-    /// write while any other program writes: it takes no lock on the .mdx and tears it. Never picked by Auto.
+    /// so choose this when Access or Jet programs read the tables while Thunder.Dbf writes. It also takes the
+    /// lock Jet takes in the .mdx for the changes that can crash a Jet reader partway: a node splitting
+    /// (when writes are forced to disk: FlushWritesToDisk or UseJournal), a batch of deferred changes, and a rewrite of the index. Jet itself mustn't write while any other program writes: that
+    /// tears the .mdx. Never picked by Auto.
     /// </summary>
     Jet,
 }
@@ -197,9 +200,16 @@ internal sealed class DbfLocks
     public DbfLock Range((long Offset, long Length) range, DbfErrorCode code, string message, TimeSpan? timeout = null) =>
         Take(range, code, message, timeout);
 
+    /// <summary>
+    /// The byte Jet holds in an .mdx while it reads or changes it. Its readers take it for moments at a
+    /// time, one after another, so this looks again at once instead of after a pause they'd win every time.
+    /// </summary>
+    public DbfLock JetIndex(TimeSpan? timeout = null) =>
+        Take((HeaderByte, 1), DbfErrorCode.TableLocked, "Another program is using this table's .mdx index.", timeout, contended: true);
+
     // ---- taking and releasing -----------------------------------------------------------
 
-    private DbfLock Take((long Offset, long Length) range, DbfErrorCode code, string message, TimeSpan? timeout = null)
+    private DbfLock Take((long Offset, long Length) range, DbfErrorCode code, string message, TimeSpan? timeout = null, bool contended = false)
     {
         var wait = timeout ?? Timeout;
         if (_file is null || _registry is null)
@@ -208,7 +218,7 @@ internal sealed class DbfLocks
             throw Unsupported(null);
 
         var timer = Stopwatch.StartNew();
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             // Other tables in this process count as other programs: operating-system locks can't
             // tell them apart on Linux, so the registry does.
@@ -228,7 +238,12 @@ internal sealed class DbfLocks
                 throw new DbfException(code, message,
                     $"Waited {wait.TotalSeconds:0.#} s. Try again in a moment, or raise LockTimeout if the other program holds locks for long.",
                     _path);
-            Thread.Sleep(RetryDelay);
+            if (!contended)
+                Thread.Sleep(RetryDelay);
+            else if (attempt < 20)
+                Thread.Yield();
+            else
+                Thread.Sleep(1);
         }
     }
 

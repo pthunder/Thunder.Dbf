@@ -46,7 +46,7 @@ For migrations and bulk loads, `table.DeferIndexWrites = true` with `using (tabl
 
 #### What others see meanwhile
 
-While the batch runs, the FoxPro index lock is held too, so Visual FoxPro users wait for it, readers included. dBASE takes no index lock to read: during the batch its users see the batch's records but the `.mdx` as it was before it, and while the batch is being written at the end, a part-written `.mdx`; Thunder.Dbf readers in other processes see the same.
+While the batch runs, the FoxPro index lock is held too, so Visual FoxPro users wait for it, readers included. dBASE takes no index lock to read: during the batch its users see the batch's records but the `.mdx` as it was before it, and while the batch is being written at the end, a part-written `.mdx`; Thunder.Dbf readers in other processes see the same. A part-written `.mdx` can crash Access and other Jet programs, so if they read the table, set `LockScheme = DbfLockScheme.Jet`: the batch is then written under [Jet's own lock](locking.md#what-the-locks-dont-cover), `LockTable()` fails with `TableLocked` if it can't have it within `LockTimeout`, and disposing the lock can wait up to 10 seconds (or `LockTimeout`, if longer) for a program that keeps it.
 
 #### If it's cut off
 
