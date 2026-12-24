@@ -2,7 +2,8 @@
 //      [ lock ] ---------> 4,026,531,838        Jet locks one byte of the .mdx while it reads or changes
 //      reads the tree      [ or waits ]         it, and crashes on a half-written batch. Under the Jet
 //      [ unlock ]  <------ a batch's turn       scheme Thunder.Dbf writes a batch only while it has that byte.
-//                                               Single writes go by the change counter: MdxChangeCounterTests.
+//                                               Single writes go by the change counter (MdxChangeCounterTests)
+//                                               and take the byte only while a page splits, step by forced step.
 
 namespace Thunder.Dbf.Tests;
 
@@ -361,6 +362,111 @@ public sealed class JetIndexLockTests : IDisposable
             Assert.Equal(DbfErrorCode.TableLocked, Assert.Throws<DbfException>(run).Code);
         Assert.Equal(before, SharedFile.ReadAllBytes(_mdx));
         run();
+    }
+
+    // A split forced to disk step by step leaves a reader time to meet it half done, which crashed Jet.
+    [Theory]
+    [InlineData(DbfLockScheme.Jet, true)]
+    [InlineData(DbfLockScheme.Jet, false)] // unforced, holding the byte for every split shut the readers out
+    [InlineData(DbfLockScheme.Dbase, true)]
+    public void A_split_forced_to_disk_has_the_index_from_its_first_visible_step_to_its_last(DbfLockScheme scheme, bool forced)
+    {
+        using var reader = new JetReader(_mdx);
+        using var table = OpenWritable(scheme);
+        using var file = new WatchedFile(_mdx, () => !reader.CanLock());
+        using var index = MdxIndex.Open(file, leaveOpen: true);
+        index.TableLocks = () => table.Locks;
+        var counterAt = index["BYID"].HeaderPage * 512L + 20;
+        var splits = 0;
+        var before = reader.ReadAll();
+        var (heldLooks, freeLooks) = (0, 0);
+        index.ForcesWrites = () => // asked at each step of a split
+        {
+            if (!reader.CanLock())
+                heldLooks++;
+            else
+            {
+                freeLooks++;
+                if (scheme == DbfLockScheme.Jet && forced)
+                    Assert.Equal(Tree(before), Tree(reader.ReadAll())); // nothing a reader can reach has changed yet
+            }
+            return forced;
+        };
+        for (var i = 0; i < 1500; i++) // enough for interior nodes and the root to split too
+        {
+            var length = file.Length;
+            file.Writes.Clear();
+            index["BYID"].Insert(MdxKeys.EncodeNumeric(1000m + i * 7919 % 1500, NumericKeyStyle.Jet), 5);
+            Assert.True(reader.CanLock());
+            var split = file.Length > length;
+            splits += split ? 1 : 0;
+            // New pages go out before the byte is taken, and it's kept until the counter has moved.
+            Assert.All(file.Writes.Where(w => w.Offset >= length), w => Assert.False(w.Held));
+            Assert.Equal(counterAt, file.Writes[^1].Offset);
+            Assert.Equal(split && forced && scheme == DbfLockScheme.Jet, file.Writes[^1].Held);
+            before = reader.ReadAll();
+        }
+        Assert.True(splits > 20 && freeLooks > 20, $"{splits} splits, {freeLooks} looks");
+        Assert.Equal(scheme == DbfLockScheme.Jet && forced, heldLooks > 20);
+
+        static (string Pages, long Keys) Tree(byte[] file)
+        {
+            using var index = MdxIndex.Open(new MemoryStream(file));
+            return (string.Join(",", index["BYID"].OwnPages()), index["BYID"].CountKeys());
+        }
+    }
+
+    // Notes for each write whether the byte was held at the time.
+    private sealed class WatchedFile(string path, Func<bool> held) : FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 0)
+    {
+        public readonly List<(long Offset, bool Held)> Writes = [];
+
+        public override void Write(ReadOnlySpan<byte> buffer) => Write(buffer.ToArray(), 0, buffer.Length);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes.Add((Position, held()));
+            base.Write(buffer, offset, count);
+        }
+    }
+
+    [Fact]
+    public void A_reader_that_hangs_holds_an_import_up_once_not_at_every_split()
+    {
+        var patience = MdxIndex.LockPatience;
+        MdxIndex.LockPatience = TimeSpan.FromSeconds(2);
+        try
+        {
+            using var reader = new JetReader(_mdx);
+            using (var table = OpenWritable())
+            {
+                table.FlushWritesToDisk = true;
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                using (reader.Lock())
+                    table.AppendRange(Enumerable.Range(0, 600).Select(i => new object?[] { 1000 + i, $"row{i}" }));
+                Assert.True(timer.Elapsed >= TimeSpan.FromSeconds(1.9), $"waited {timer.Elapsed}"); // it waited
+                Assert.True(timer.Elapsed < TimeSpan.FromSeconds(60), $"waited {timer.Elapsed}"); // 40-odd splits at 2 s each would be 90
+
+                // That program is gone, and the next write waits for a reader that's only slow.
+                var held = reader.Lock();
+                var stillHeld = true;
+                var release = new Thread(() =>
+                {
+                    Thread.Sleep(800);
+                    Volatile.Write(ref stillHeld, false);
+                    held.Dispose();
+                });
+                release.Start();
+                table.AppendRange(Enumerable.Range(0, 60).Select(i => new object?[] { 2000 + i, $"more{i}" }));
+                Assert.False(Volatile.Read(ref stillHeld), "it went on without waiting");
+                release.Join();
+            }
+            AssertInStep(960);
+        }
+        finally
+        {
+            MdxIndex.LockPatience = patience;
+        }
     }
 
     [Fact]

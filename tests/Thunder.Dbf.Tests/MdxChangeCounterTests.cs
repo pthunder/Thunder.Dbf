@@ -88,12 +88,28 @@ public sealed class MdxChangeCounterTests : IDisposable
     [InlineData(255, 10_000, 255)]
     [InlineData(256, 10_000, 1)]
     [InlineData(256, 100, 1)] // counted over the whole call, not commit by commit
-    [InlineData(512, 256, 1)]
+    [InlineData(512, 256, 2)] // and one more at each commit
     public void An_import_always_leaves_the_counter_moved(int rows, int commitEvery, int moved)
     {
         using var table = OpenWritable();
         Assert.Equal((moved, moved), Moves(() => table.AppendRange(Rows(rows), commitEvery)));
         Assert.Equal((1, 1), Moves(() => table.Append(5000, "one more")));
+    }
+
+    // The index stands still between commits, so that's where a reader finds the counter.
+    [Fact]
+    public void An_import_leaves_the_counter_moved_at_every_commit()
+    {
+        using var table = OpenWritable();
+        var seen = new List<byte>();
+        table.AppendRange(Rows(1024).Select((row, i) =>
+        {
+            if (i % 256 == 0)
+                seen.Add(Counter("BYID"));
+            return row;
+        }), commitEvery: 256);
+        seen.Add(Counter("BYID"));
+        Assert.Equal(5, seen.Distinct().Count());
     }
 
     [Fact]

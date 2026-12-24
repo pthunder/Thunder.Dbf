@@ -865,7 +865,7 @@ public sealed partial class DbfTable : IDisposable
     }
 
     // Jet's lock on the .mdx, after the table's own locks; null unless the scheme is Jet's. Only for steps that
-    // rewrite the index: an ordinary write doesn't need it (see MdxIndex.LockBesideJet).
+    // rewrite the index: other writes take it as they need it (see MdxIndex.HoldBesideJet).
     private DbfLock? LockMdx() => _index?.LockBesideJet();
 
     internal DbfLocks Locks => _locks ??= new DbfLocks(_stream as FileStream, _path, _lockScheme, Header) { Timeout = _lockTimeout, RequireLocks = _requireLocks };
@@ -1110,6 +1110,7 @@ public sealed partial class DbfTable : IDisposable
     // changed the table since it was opened: header, index tags, blockers and the file's real size.
     private void PrepareWrite(bool appending)
     {
+        _index?.BeginWrite();
         Refresh();
         var watched = WatchesFolder;
         var folder = watched ? null : FolderStamp();
@@ -1730,6 +1731,7 @@ public sealed partial class DbfTable : IDisposable
         _pendingIndexChanges.Clear();
         foreach (var (changes, recordNumber) in pending)
             ApplyIndexChanges(changes, recordNumber);
+        _index?.CommitKeyChanges();
         CommitIndexes();
         // An earlier commit of this batch that failed after its rows were counted dropped their keys
         // (DropUncommittedKeys): the note is what tells the next writer, here or in another process,
