@@ -194,7 +194,8 @@ public sealed partial class MdxIndex
     {
         if (_batch is not { } batch)
             return true;
-        MoveWrappedCounters(); // still in the batch: it goes out with the tag headers
+        SettleCounters(); // still in the batch: it goes out with the tag headers
+        _keyChanges = null;
         _batch = null; // a write that throws below ends the batch too: the table keeps its note on the exception
 
         // New blocks first (nothing on disk points at them yet), then, once they're out, the tree blocks
@@ -272,8 +273,10 @@ public sealed partial class MdxIndex
         WriteCounter(headerPage, (byte)(bytes[0] + 1));
         if (_keyChanges is { } changes)
         {
-            changes[headerPage] = changes.GetValueOrDefault(headerPage) + 1;
-            _commitChanges[headerPage] = _commitChanges.GetValueOrDefault(headerPage) + 1;
+            if (!changes.TryGetValue(headerPage, out var counter))
+                changes[headerPage] = counter = new CallCounter(bytes[0]);
+            counter.Now = (byte)(bytes[0] + 1);
+            counter.Changed = true;
         }
     }
 
@@ -288,52 +291,64 @@ public sealed partial class MdxIndex
     private void WriteCounter(int headerPage, byte value) =>
         WriteRaw((long)headerPage * PageSize + MdxTag.ChangeCounterOffset, [value]);
 
-    // Keys added or removed by a call that makes many changes, by tag header page. The counter is one byte: a
-    // multiple of 256 changes would leave it as it was, and a Jet reader that looked before and after the call
-    // would go on using the pages it remembers. One more moves it.
-    private Dictionary<int, int>? _keyChanges;
-    private readonly Dictionary<int, int> _commitChanges = []; // the same, since the call's last commit
+    // The counters of the tags a call that makes many changes has changed, by tag header page. The counter is one
+    // byte: 256 changes leave it as it was, and a Jet reader that looked before and after them would go on using
+    // the pages it remembers. So at each commit, and at the end, it's moved on until it's neither what it was
+    // before the call nor what it was at the commit before: between commits the index stands still while rows are
+    // written, so that's when a reader mostly looks. The table's locks keep other writers out meanwhile.
+    private Dictionary<int, CallCounter>? _keyChanges;
 
-    /// <summary>Starts counting one call's key changes, until <see cref="EndKeyChanges"/>.</summary>
-    internal void BeginKeyChanges()
+    private sealed class CallCounter(byte before)
     {
-        if (_batch is not null)
-            return; // a batch counts all its changes together
-        _keyChanges = [];
-        _commitChanges.Clear();
+        public readonly byte BeforeCall = before;
+        public byte LastCommit = before;
+        public byte Now = before;
+        public bool Changed; // since the last commit
     }
 
     /// <summary>
-    /// The call commits: between commits the index stands still while rows are written, so that's when a reader
-    /// mostly looks, and with 256 keys to a commit it would find the counter where it was every time.
+    /// Starts watching the counters over one call. Disposing it stops, however the call ended: what a failed
+    /// one left would be out of date by the next.
     /// </summary>
-    internal void CommitKeyChanges()
+    internal DbfLock? BeginKeyChanges()
     {
-        if (_batch is not null || _keyChanges is not { } changes)
-            return;
-        foreach (var (headerPage, count) in _commitChanges)
-        {
-            if (count % 256 != 0)
-                continue;
-            BumpCounter(headerPage);
-            changes[headerPage]++;
-        }
-        _commitChanges.Clear();
+        if (_batch is not null)
+            return null; // a batch watches them itself, as one change
+        _keyChanges = [];
+        return new DbfLock(() => _keyChanges = null);
     }
 
-    /// <summary>Ends <see cref="BeginKeyChanges"/>, moving the counter of a tag that would otherwise be back where it was.</summary>
+    /// <summary>The call commits: leaves the counter of each tag it changed at a value of its own.</summary>
+    internal void CommitKeyChanges()
+    {
+        if (_batch is null)
+            SettleCounters();
+    }
+
+    /// <summary>The call's changes are all made: settles what no commit has.</summary>
     internal void EndKeyChanges(bool toDisk)
     {
-        if (_batch is null && MoveWrappedCounters())
+        if (_batch is null && SettleCounters())
             DbfTable.FlushToDisk(_stream, toDisk);
     }
 
-    private bool MoveWrappedCounters()
+    private bool SettleCounters()
     {
-        var wrapped = _keyChanges?.Where(c => c.Value % 256 == 0).Select(c => c.Key).ToList() ?? [];
-        _keyChanges = null;
-        wrapped.ForEach(BumpCounter);
-        return wrapped.Count > 0;
+        var moved = false;
+        foreach (var (headerPage, counter) in _keyChanges ?? [])
+        {
+            if (!counter.Changed)
+                continue;
+            while (counter.Now == counter.BeforeCall || counter.Now == counter.LastCommit)
+            {
+                BumpCounter(headerPage);
+                counter.Now++;
+                moved = true;
+            }
+            counter.LastCommit = counter.Now;
+            counter.Changed = false;
+        }
+        return moved;
     }
 
     /// <summary>The file's length, counting what a batch has added but not yet written.</summary>

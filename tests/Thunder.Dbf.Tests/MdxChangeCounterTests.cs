@@ -89,6 +89,7 @@ public sealed class MdxChangeCounterTests : IDisposable
     [InlineData(256, 10_000, 1)]
     [InlineData(256, 100, 1)] // counted over the whole call, not commit by commit
     [InlineData(512, 256, 2)] // and one more at each commit
+    [InlineData(511, 256, 2)] // back at the start, and one more would be the last commit's
     public void An_import_always_leaves_the_counter_moved(int rows, int commitEvery, int moved)
     {
         using var table = OpenWritable();
@@ -97,19 +98,28 @@ public sealed class MdxChangeCounterTests : IDisposable
     }
 
     // The index stands still between commits, so that's where a reader finds the counter.
-    [Fact]
-    public void An_import_leaves_the_counter_moved_at_every_commit()
+    [Theory]
+    [InlineData(1024, 256)]
+    [InlineData(511, 256)]
+    [InlineData(512, 255)]
+    [InlineData(300, 1)]
+    [InlineData(1100, 257)]
+    public void An_import_leaves_the_counter_moved_at_every_commit(int rows, int commitEvery)
     {
         using var table = OpenWritable();
         var seen = new List<byte>();
-        table.AppendRange(Rows(1024).Select((row, i) =>
+        table.AppendRange(Rows(rows).Select((row, i) =>
         {
-            if (i % 256 == 0)
+            if (i % commitEvery == 0)
                 seen.Add(Counter("BYID"));
             return row;
-        }), commitEvery: 256);
+        }), commitEvery);
         seen.Add(Counter("BYID"));
-        Assert.Equal(5, seen.Distinct().Count());
+        for (var i = 1; i < seen.Count; i++)
+        {
+            Assert.NotEqual(seen[0], seen[i]);
+            Assert.NotEqual(seen[i - 1], seen[i]);
+        }
     }
 
     [Fact]
@@ -120,6 +130,27 @@ public sealed class MdxChangeCounterTests : IDisposable
             Assert.Throws<InvalidOperationException>(() => table.AppendRange(Rows(256).Concat(
                 Enumerable.Range(0, 1).Select<int, object?[]>(_ => throw new InvalidOperationException("the source failed")))))));
         Assert.Equal(556, table.RecordCount);
+    }
+
+    [Fact]
+    public void A_failed_import_leaves_nothing_behind_for_the_next_write()
+    {
+        using var table = DbfTable.Open(_path, writable: true, exclusive: true);
+        table.FlushWritesToDisk = false;
+        table.CreateIndexTag("ONCE", "name", unique: true);
+        var commits = 0;
+        table.CrashPoint = point =>
+        {
+            if (point == "committing" && ++commits > 1)
+                throw new IOException("the disk is full");
+        };
+        Assert.Throws<IOException>(() => table.AppendRange(Rows(213), commitEvery: 212));
+        table.CrashPoint = null;
+        Assert.Equal(512, table.RecordCount);
+        table.RebuildIndex(); // 512 keys, so the rebuild moves the counter by itself
+        var once = Counter("ONCE");
+        Assert.Equal((1, 1), Moves(() => table.Append(5000, "name5")));
+        Assert.Equal(once, Counter("ONCE")); // it has that name already: no key changed, so the counter doesn't move
     }
 
     private static IEnumerable<object?[]> Rows(int count) => Enumerable.Range(0, count).Select(i => new object?[] { 1000 + i, $"row{i}" });

@@ -1605,7 +1605,7 @@ public sealed partial class DbfTable : IDisposable
         using var header = Locks.Header();
         using var append = Locks.Append();
         PrepareWrite(appending: true);
-        _index?.BeginKeyChanges();
+        using var watched = _index?.BeginKeyChanges();
 
         var added = 0;
         try
@@ -2538,7 +2538,7 @@ public sealed partial class DbfTable : IDisposable
         var done = new List<Action>();
         try
         {
-            _index?.BeginKeyChanges();
+            using var watched = _index?.BeginKeyChanges();
             for (var number = entry.RecordNumber; number <= RecordCount; number++)
             {
                 var record = Read(number - 1);
