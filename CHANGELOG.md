@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`[DbfRecordIndex]` for typed records:** it fills a property with the record's 0-based index, the one `Read`, `UpdateRecord`, `Delete` and `Recall` take, so you no longer subtract 1 from `[DbfRecordNumber]` (#83, asked for by GuidoNeele). `Read`, `ReadAll` and LINQ queries all fill it.
+
 ## [0.6.1] - 2026-12-24
 
 For anyone whose dBASE tables are read by Access or another Jet program while Thunder.Dbf writes them. Nothing in the public API changed.
