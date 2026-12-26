@@ -209,6 +209,50 @@ public sealed class TypedRecordTests : IDisposable
         Assert.Equal(table.ReadAll<Narrow>().Count(), fixedUser.Count());
     }
 
+    public sealed class TwoViews
+    {
+        [DbfField("AMOUNT")] public decimal Exact { get; set; }   // mapped first, and exact enough to seek
+        [DbfField("AMOUNT")] public int Rounded { get; set; }     // 1.4 reads as 1
+    }
+
+    [Fact]
+    public void A_field_mapped_twice_seeks_only_through_the_property_that_holds_it_exactly()
+    {
+        var path = Path.Combine(_dir.FullName, "TWOVIEWS.DBF");
+        using var table = DbfTable.Create(path, [DbfFieldDefinition.Numeric("AMOUNT", 6, 1)]);
+        foreach (var amount in new[] { 1.4m, 1.0m, 2.0m })
+            table.Append(amount);
+        table.CreateIndexTag("AMOUNT", "AMOUNT");
+
+        var exact = table.AsQueryable<TwoViews>().Where(v => v.Exact == 1.4m);
+        Assert.StartsWith("seek", exact.Explain());
+        Assert.Equal([1.4m], exact.Select(v => v.Exact).ToList());
+
+        var rounded = table.AsQueryable<TwoViews>().Where(v => v.Rounded == 1);
+        Assert.StartsWith("scan", rounded.Explain());
+        Assert.Equal([1.4m, 1.0m], rounded.Select(v => v.Exact).ToList());
+    }
+
+    public sealed class Doubled
+    {
+        public int Id { get; set; }
+        [DbfRecordIndex] public int Index { get; set; }
+        [DbfRecordIndex] public long? Position { get; set; }
+        [DbfRecordNumber] public int Recno { get; set; }
+        [DbfRecordNumber] public long Number { get; set; }
+        [DbfDeleted] public bool Deleted { get; set; }
+        [DbfDeleted] public bool Gone { get; set; }
+    }
+
+    [Fact]
+    public void Two_properties_with_the_same_record_attribute_are_both_filled()
+    {
+        using var table = DbfTable.Open(_path, writable: true);
+        table.Delete(1);
+        var item = table.Read<Doubled>(1);
+        Assert.Equal((1, 1L, 2, 2L, true, true), (item.Index, item.Position, item.Recno, item.Number, item.Deleted, item.Gone));
+    }
+
     [Fact]
     public void Values_that_arent_plain_constants_or_captured_variables_scan()
     {

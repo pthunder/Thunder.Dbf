@@ -152,8 +152,9 @@ internal sealed class DbfQueryProvider<[DynamicallyAccessedMembers(DbfMapper.Mem
         // float...) changes which values compare equal, and the index can't follow that.
         if (StripLift(member) is not MemberExpression { Expression: { } owner } access || owner != parameter)
             return null;
+        // The type is the one of the property in the condition: another property may map the same field losslessly.
         var field = _mapper.FieldOf(access.Member);
-        if (field < 0 || !IsStable(value) || !Lossless(table.Fields[field], _mapper.PropertyTypeOf(field)))
+        if (field < 0 || !IsStable(value) || !Lossless(table.Fields[field], access.Type))
             return null;
         try
         {

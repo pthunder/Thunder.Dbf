@@ -53,9 +53,10 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
     private static readonly ConcurrentDictionary<string, DbfMapper<T>> Cache = new();
 
     private readonly (PropertyInfo Property, int Field)[] _fields;
-    private readonly PropertyInfo? _recordNumber;
-    private readonly PropertyInfo? _recordIndex;
-    private readonly PropertyInfo? _deleted;
+    // Lists, so a class with two of a kind has both filled: one left at 0 would point at the first record.
+    private readonly List<PropertyInfo> _recordNumbers = [];
+    private readonly List<PropertyInfo> _recordIndexes = [];
+    private readonly List<PropertyInfo> _deletedMarks = [];
 
     private DbfMapper(IReadOnlyList<DbfField> fields)
     {
@@ -66,17 +67,17 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
                 continue;
             if (property.IsDefined(typeof(DbfRecordNumberAttribute)))
             {
-                _recordNumber = property;
+                _recordNumbers.Add(property);
                 continue;
             }
             if (property.IsDefined(typeof(DbfRecordIndexAttribute)))
             {
-                _recordIndex = property;
+                _recordIndexes.Add(property);
                 continue;
             }
             if (property.IsDefined(typeof(DbfDeletedAttribute)))
             {
-                _deleted = property;
+                _deletedMarks.Add(property);
                 continue;
             }
 
@@ -114,9 +115,6 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
             ? hit.Field
             : -1;
 
-    /// <summary>The property type a field maps to, for <see cref="FieldOf"/>'s result.</summary>
-    public Type PropertyTypeOf(int field) => _fields.First(f => f.Field == field).Property.PropertyType;
-
     public T ToObject(DbfRecord record)
     {
         var item = new T();
@@ -126,9 +124,12 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
                 continue;
             property.SetValue(item, Convert(record[field], property.PropertyType, property.Name));
         }
-        _recordNumber?.SetValue(item, Convert(record.RecordNumber, _recordNumber.PropertyType, _recordNumber.Name));
-        _recordIndex?.SetValue(item, Convert(record.Index, _recordIndex.PropertyType, _recordIndex.Name));
-        _deleted?.SetValue(item, record.IsDeleted);
+        foreach (var property in _recordNumbers)
+            property.SetValue(item, Convert(record.RecordNumber, property.PropertyType, property.Name));
+        foreach (var property in _recordIndexes)
+            property.SetValue(item, Convert(record.Index, property.PropertyType, property.Name));
+        foreach (var property in _deletedMarks)
+            property.SetValue(item, record.IsDeleted);
         return item;
     }
 

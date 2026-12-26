@@ -10,9 +10,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+A small release for typed records: one addition and two fixes. Everything else works as it did in 0.6.1.
+
 ### Added
 
 - **`[DbfRecordIndex]` for typed records:** it fills a property with the record's 0-based index, the one `Read`, `UpdateRecord`, `Delete` and `Recall` take, so you no longer subtract 1 from `[DbfRecordNumber]` (#83, asked for by GuidoNeele). `Read`, `ReadAll` and LINQ queries all fill it.
+
+### Fixed
+
+- **A LINQ query no longer misses records when two properties map the same field with different types.** With a field that has decimals mapped to both a `decimal` and an `int`, a condition on the `int` could be answered through the index as if it were the `decimal`: `Rounded == 1` left out a record holding 1.4, which a scan finds. It now scans.
+- **Two properties with the same record attribute are both filled.** With `[DbfRecordNumber]` or `[DbfDeleted]` on two properties of a class, only the last got its value.
 
 ## [0.6.1] - 2026-12-24
 
