@@ -51,6 +51,52 @@ public sealed class TypedRecordTests : IDisposable
         Assert.Null(first.NotAField);
     }
 
+    public sealed class Indexed
+    {
+        public int Id { get; set; }
+        public string? User { get; set; }
+        [DbfRecordIndex] public int Index { get; set; }
+    }
+
+    public sealed class IndexedAndNumbered
+    {
+        [DbfRecordIndex] public long? Id { get; set; } // named after a field, but holds the index and is never written to it
+        public string? User { get; set; }
+        [DbfRecordNumber] public int Recno { get; set; }
+    }
+
+    [Fact]
+    public void A_record_index_goes_straight_back_to_update_and_delete()
+    {
+        using var table = DbfTable.Open(_path, writable: true);
+        table.Delete(0); // so a record's place among the live ones isn't its index
+        var expected = table.ReadAll().Where(r => !r.IsDeleted).Select(r => (r.Index, Convert.ToInt32(r["ID"]))).ToList();
+        Assert.NotEmpty(expected);
+        Assert.Equal(expected, table.ReadAll<Indexed>().Select(c => (c.Index, c.Id)));
+        Assert.Equal(expected.Order(), table.AsQueryable<Indexed>().ToList().Select(c => (c.Index, c.Id)).Order());
+
+        var (index, id) = expected[^1];
+        var one = table.AsQueryable<Indexed>().Where(c => c.Id == id && c.Index == index).Single();
+        Assert.Equal(one.Id, table.Read<Indexed>(one.Index).Id);
+        one.User = "by index";
+        table.UpdateRecord(one.Index, one);
+        Assert.Equal("by index", table.Read(one.Index)["USER"]);
+        table.Delete(one.Index);
+        Assert.DoesNotContain(table.ReadAll<Indexed>(), c => c.Index == one.Index);
+    }
+
+    [Fact]
+    public void A_record_index_and_number_work_side_by_side_and_neither_is_written()
+    {
+        using var table = DbfTable.Open(_path, writable: true);
+        var id = table.Read(1)["ID"];
+        var item = table.Read<IndexedAndNumbered>(1);
+        Assert.Equal((1L, 2), (item.Id, item.Recno));
+        item.Id = 77;
+        table.UpdateRecord(1, item);
+        Assert.Equal(id, table.Read(1)["ID"]);
+    }
+
     [Fact]
     public void A_typo_in_DbfField_is_reported_not_ignored()
     {
