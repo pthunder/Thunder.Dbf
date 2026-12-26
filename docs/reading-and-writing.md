@@ -149,7 +149,8 @@ public sealed class Contact
     public string? Zip { get; set; }
     [DbfField("LASTDATE")] public DateTime? LastCall { get; set; }
     public decimal? Credit { get; set; }
-    [DbfRecordNumber] public int Recno { get; set; }   // RECNO(), filled when reading
+    [DbfRecordNumber] public int Recno { get; set; }   // RECNO(), from 1, filled when reading
+    [DbfRecordIndex] public int Index { get; set; }     // the same record from 0, as Read and UpdateRecord take it
     [DbfIgnore] public string? Note { get; set; }       // not a field
 }
 
@@ -157,8 +158,11 @@ foreach (var c in contacts.ReadAll<Contact>()) { }     // live records, streamed
 var one = contacts.Read<Contact>(41);
 var index = contacts.AppendRecord(new Contact { Company = "ACME", Zip = "94105" });
 one.Credit = 2500m;
-contacts.UpdateRecord(41, one);                        // through UpdateFields: other fields stay as they are on disk
+contacts.UpdateRecord(one.Index, one);                 // through UpdateFields: other fields stay as they are on disk
+contacts.Delete(one.Index);
 ```
+
+`[DbfRecordNumber]` and `[DbfRecordIndex]` are filled by `Read`, `ReadAll` and LINQ queries alike, and never written. Use either or both. `Pack` renumbers the records after a deleted one, so read them again after it.
 
 `AsQueryable<T>()` gives a LINQ query. An equality on a field with its own complete `.mdx` tag (not `UNIQUE`, no `FOR` filter other than `.NOT. DELETED()`) becomes a seek. Everything else scans, streaming. Either way the whole query then runs as LINQ to Objects over the candidates, so an index can only make it faster, never change the answer:
 

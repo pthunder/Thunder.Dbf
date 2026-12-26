@@ -28,9 +28,20 @@ public sealed class DbfFieldAttribute(string name) : Attribute
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class DbfIgnoreAttribute : Attribute;
 
-/// <summary>Receives the record's 1-based number (dBASE's RECNO()) when reading. Never written.</summary>
+/// <summary>
+/// Receives the record's 1-based number (dBASE's RECNO()) when reading. Never written. For the 0-based index
+/// that Read, UpdateRecord and Delete take, use <see cref="DbfRecordIndexAttribute"/>.
+/// </summary>
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class DbfRecordNumberAttribute : Attribute;
+
+/// <summary>
+/// Receives the record's 0-based index when reading: the one Read, UpdateRecord, Delete and Recall take, one
+/// less than <see cref="DbfRecordNumberAttribute"/>. Never written. A pack renumbers the records after a
+/// deleted one, so read them again after it.
+/// </summary>
+[AttributeUsage(AttributeTargets.Property)]
+public sealed class DbfRecordIndexAttribute : Attribute;
 
 /// <summary>Receives the record's deletion mark when reading. Never written; use Delete or Recall.</summary>
 [AttributeUsage(AttributeTargets.Property)]
@@ -43,6 +54,7 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
 
     private readonly (PropertyInfo Property, int Field)[] _fields;
     private readonly PropertyInfo? _recordNumber;
+    private readonly PropertyInfo? _recordIndex;
     private readonly PropertyInfo? _deleted;
 
     private DbfMapper(IReadOnlyList<DbfField> fields)
@@ -55,6 +67,11 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
             if (property.IsDefined(typeof(DbfRecordNumberAttribute)))
             {
                 _recordNumber = property;
+                continue;
+            }
+            if (property.IsDefined(typeof(DbfRecordIndexAttribute)))
+            {
+                _recordIndex = property;
                 continue;
             }
             if (property.IsDefined(typeof(DbfDeletedAttribute)))
@@ -110,6 +127,7 @@ internal sealed class DbfMapper<[DynamicallyAccessedMembers(DbfMapper.Members)] 
             property.SetValue(item, Convert(record[field], property.PropertyType, property.Name));
         }
         _recordNumber?.SetValue(item, Convert(record.RecordNumber, _recordNumber.PropertyType, _recordNumber.Name));
+        _recordIndex?.SetValue(item, Convert(record.Index, _recordIndex.PropertyType, _recordIndex.Name));
         _deleted?.SetValue(item, record.IsDeleted);
         return item;
     }
