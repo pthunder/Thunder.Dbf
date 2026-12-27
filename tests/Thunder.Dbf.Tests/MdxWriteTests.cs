@@ -136,7 +136,7 @@ public sealed class MdxWriteTests : IDisposable
             MdxIndex.MaxUnchangedPages = saved;
         }
 
-        Assert.Equal(SharedFile.ReadAllBytes(Path.Combine(plain, "CHANGELOG.MDX")), SharedFile.ReadAllBytes(Path.ChangeExtension(_table, ".MDX")));
+        Assert.Equal(BytesButDate(Path.Combine(plain, "CHANGELOG.MDX")), BytesButDate(Path.ChangeExtension(_table, ".MDX")));
         AssertIndexMatchesTable();
     }
 
@@ -195,7 +195,7 @@ public sealed class MdxWriteTests : IDisposable
                 GrowThenEmpty(table);
         }
 
-        Assert.Equal(SharedFile.ReadAllBytes(Path.Combine(plain, "CHANGELOG.MDX")), SharedFile.ReadAllBytes(Path.ChangeExtension(_table, ".MDX")));
+        Assert.Equal(BytesButDate(Path.Combine(plain, "CHANGELOG.MDX")), BytesButDate(Path.ChangeExtension(_table, ".MDX")));
         AssertIndexMatchesTable();
     }
 
@@ -366,6 +366,14 @@ public sealed class MdxWriteTests : IDisposable
             var now = SharedFile.ReadAllBytes(Path.Combine(_dir.FullName, name));
             Assert.True(bytes.AsSpan(4).SequenceEqual(now.AsSpan(4)), $"{name} changed"); // header dates may differ
         }
+    }
+
+    // An .mdx without its last-update date (bytes 44-46), which differs when midnight falls between two runs.
+    private static byte[] BytesButDate(string mdx)
+    {
+        var bytes = SharedFile.ReadAllBytes(mdx);
+        bytes.AsSpan(44, 3).Clear();
+        return bytes;
     }
 
     // ---- the oracle -------------------------------------------------------------------------

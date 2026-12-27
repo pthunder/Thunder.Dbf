@@ -162,6 +162,7 @@ public class DbfTableTests
     public void Files_round_trip_on_disk()
     {
         var path = Path.Combine(Path.GetTempPath(), $"thunder-{Guid.NewGuid():N}.dbf");
+        var started = DateOnly.FromDateTime(DateTime.Today);
         try
         {
             using (var table = DbfTable.Create(path, Employees))
@@ -172,7 +173,7 @@ public class DbfTableTests
 
             using var readOnly = DbfTable.Open(path);
             Assert.Equal(["Smith", "Jones"], readOnly.ReadAll().Select(r => r["NAME"]));
-            Assert.Equal(DateOnly.FromDateTime(DateTime.Today), readOnly.Header.LastUpdate);
+            Assert.InRange(readOnly.Header.LastUpdate!.Value, started, DateOnly.FromDateTime(DateTime.Today)); // midnight may pass meanwhile
         }
         finally
         {
